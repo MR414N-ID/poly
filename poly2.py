@@ -34,11 +34,11 @@ POLYMARKET_FUNDER_ADDRESS = os.getenv("POLYMARKET_FUNDER_ADDRESS", "")
 
 BOT_IMAGE_URL = "https://i.ibb.co/KpS4ZD3R/file-0000000096888211b59a5bc34420ef0c.png"
 
-LIVE_HOURS       = 4
+LIVE_HOURS       = 2
 HOURS_TO_CLOSE   = 6
 FALLBACK_1_HOURS = 12
 FALLBACK_2_HOURS = 20
-TOP_MARKETS      = 20
+TOP_MARKETS      = 10
 
 # Esports (CS2) — diambil lewat /events, waktu pakai gameStartTime
 ESPORTS_SERIES_IDS = [
@@ -98,6 +98,10 @@ SKIP_MARKET_KEYWORDS = [
     "draw", "tie", "seri", "imbang", "drawn",
     "win map", "win round", "win half",
     "practice", "qualify",
+    # Sub-market tambahan (hanya ambil pertandingan utama tim vs tim)
+    "game 1", "game 2", "game 3", "game 4", "game 5",
+    "handicap", "total maps", "games total",
+    "spread", "total",
 ]
 
 # ── Max spread ─────────────────────────────────────────────────
@@ -121,9 +125,9 @@ EXIT_UPPER          = 0.99
 SCAN_INTERVAL_MENIT = 5
 MIN_USDC_BALANCE    = 5.0
 
-MAX_OPEN_POSITIONS     = 10
+MAX_OPEN_POSITIONS     = 30
 ENABLE_SELL            = True
-MAX_DAILY_LOSSES       = 7
+MAX_DAILY_LOSSES       = 10
 ALERT_BALANCE_DROP_PCT = 20
 
 VIRTUAL_START_BALANCE = 10.0
@@ -849,6 +853,9 @@ async def _fetch_esports_markets(hours: float) -> list[dict]:
                     for event in data:
                         for market in event.get("markets") or []:
                             if market.get("closed"):
+                                continue
+                            mtype = market.get("sportsMarketType")
+                            if mtype and str(mtype).lower() != "moneyline":
                                 continue
                             game_time = _parse_game_time(market.get("gameStartTime"))
                             if game_time is None:
