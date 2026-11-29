@@ -92,15 +92,24 @@ MAX_SPREAD_PCT = 5.0  # skip kalau spread > 5%
 MIN_ODDS = 0.40
 MAX_ODDS = 0.60
 
-MIN_CONFIDENCE      = 60
-MAX_BET_PER_MARKET  = 1.0
+MIN_CONFIDENCE      = 65
+# Dynamic bet size berdasarkan confidence
+# 65-74% → $1, 75-79% → $2, 80%+ → $3
+
+def get_bet_amount(conf: int) -> float:
+    if conf >= 80:
+        return 3.0
+    elif conf >= 75:
+        return 2.0
+    else:
+        return 1.0
 EXIT_UPPER          = 0.99
 SCAN_INTERVAL_MENIT = 5
 MIN_USDC_BALANCE    = 5.0
 
-MAX_OPEN_POSITIONS     = 3
+MAX_OPEN_POSITIONS     = 30
 ENABLE_SELL            = True
-MAX_DAILY_LOSSES       = 3
+MAX_DAILY_LOSSES       = 10
 ALERT_BALANCE_DROP_PCT = 20
 
 VIRTUAL_START_BALANCE = 10.0
@@ -1162,9 +1171,11 @@ async def manage_open_positions() -> int:
         return 0
     sold = 0
     demo = is_demo()
+    notif_data = _load_json("notif_cache.json", {})
 
     for market_id, pos in list(positions.items()):
         token_id = pos["token_id"]
+        cost     = float(pos.get("cost_usd", 1.0))
 
         status          = await get_market_status(market_id)
         resolved        = False
@@ -1192,7 +1203,7 @@ async def manage_open_positions() -> int:
                     gain = shares * 1.0
                     bal  = load_virtual_balance() + gain
                     save_virtual_balance(bal)
-                    close_position(market_id, realized_pnl=gain - pos["cost_usd"],
+                    close_position(market_id, realized_pnl=gain - cost,
                                    exit_price=1.0, reason="MENANG")
                     sold += 1
                     await tg_send_photo(
@@ -1204,27 +1215,55 @@ async def manage_open_positions() -> int:
                     if res.get("success"):
                         gain    = shares * 1.0
                         tx_link = _polygonscan_link(res.get("tx_hash", ""))
-                        close_position(market_id, realized_pnl=gain - pos["cost_usd"],
+                        close_position(market_id, realized_pnl=gain - cost,
                                        exit_price=1.0, reason="MENANG")
                         sold += 1
+                        # Hapus cache notif kalau berhasil
+                        notif_data.pop(f"notif_claim_{market_id}", None)
+                        _save_json("notif_cache.json", notif_data)
                         await tg_send_photo(
                             f"🎉 <b>CLAIM BERHASIL</b>\n"
                             f"{pos['question'][:80]}\n+${gain:.2f}{tx_link}"
                         )
                     else:
-                        await tg_send(
-                            f"❌ Claim gagal: {res.get('error')}\n"
-                            f"Claim manual: {pos['question'][:80]}"
-                        )
+                        # Notif gagal claim HANYA SEKALI
+                        notif_key = f"notif_claim_{market_id}"
+                        if notif_key not in notif_data:
+                            await tg_send(
+                                f"⚠️ <b>Claim gagal — lakukan manual</b>\n"
+                                f"{pos['question'][:80]}\n"
+                                f"Setelah claim manual di Polymarket, posisi akan terhapus otomatis."
+                            )
+                            notif_data[notif_key] = True
+                            _save_json("notif_cache.json", notif_data)
+
+                        # Cek apakah posisi sudah di-claim manual
+                        # Kalau market sudah closed tapi posisi tidak ada lagi di Polymarket → hapus
+                        try:
+                            poly_client = _get_poly_client()
+                            open_pos    = list(poly_client.list_positions())
+                            open_ids    = [str(p.asset_id) for p in open_pos]
+                            if token_id not in open_ids:
+                                close_position(market_id, realized_pnl=0.0,
+                                               exit_price=1.0, reason="MENANG")
+                                notif_data.pop(notif_key, None)
+                                _save_json("notif_cache.json", notif_data)
+                                await tg_send(
+                                    f"✅ Posisi sudah di-claim manual, dihapus dari tracking.\n"
+                                    f"{pos['question'][:60]}"
+                                )
+                        except Exception as e:
+                            logger.warning(f"⚠️ Cek posisi manual gagal: {e}")
             else:
-                close_position(market_id, realized_pnl=-pos["cost_usd"],
+                close_position(market_id, realized_pnl=-cost,
                                exit_price=0.0, reason="KALAH")
                 await tg_send_photo(
                     f"❌ <b>KALAH</b>\n{pos['question'][:80]}\n"
-                    f"-${pos['cost_usd']:.2f}"
+                    f"-${cost:.2f}"
                 )
             continue
 
+        # Exit atas 0.99
         bid = get_best_bid(token_id)
         if bid is not None and bid >= EXIT_UPPER:
             shares = float(pos["shares"])
@@ -1232,25 +1271,37 @@ async def manage_open_positions() -> int:
                 gain = shares * bid
                 bal  = load_virtual_balance() + gain
                 save_virtual_balance(bal)
-                close_position(market_id, realized_pnl=gain - pos["cost_usd"],
+                close_position(market_id, realized_pnl=gain - cost,
                                exit_price=bid, reason="EXIT")
                 sold += 1
                 await tg_send_photo(
                     f"✅ <b>EXIT 0.99 (DEMO)</b>\n{pos['question'][:80]}\n"
-                    f"+${gain - pos['cost_usd']:+.2f} → saldo ${bal:.2f}"
+                    f"+${gain - cost:+.2f} → saldo ${bal:.2f}"
                 )
             else:
                 res = sell_outcome(token_id, shares)
                 if res.get("success"):
                     gain    = shares * bid
                     tx_link = _polygonscan_link(res.get("tx_hash", ""))
-                    close_position(market_id, realized_pnl=gain - pos["cost_usd"],
+                    close_position(market_id, realized_pnl=gain - cost,
                                    exit_price=bid, reason="EXIT")
                     sold += 1
+                    notif_data.pop(f"notif_sell_{market_id}", None)
+                    _save_json("notif_cache.json", notif_data)
                     await tg_send_photo(
                         f"✅ <b>JUAL 0.99</b>\n{pos['question'][:80]}\n"
-                        f"+${gain - pos['cost_usd']:+.2f}{tx_link}"
+                        f"+${gain - cost:+.2f}{tx_link}"
                     )
+                else:
+                    # Notif gagal jual HANYA SEKALI
+                    notif_key = f"notif_sell_{market_id}"
+                    if notif_key not in notif_data:
+                        await tg_send(
+                            f"⚠️ Gagal jual otomatis (no liquidity)\n"
+                            f"{pos['question'][:60]}\nTunggu market resolve."
+                        )
+                        notif_data[notif_key] = True
+                        _save_json("notif_cache.json", notif_data)
     return sold
 
 
@@ -1375,18 +1426,18 @@ async def run_cycle():
             logger.info(f"⏭️ Skip — harga aktual {ask:.2f} di luar range {MIN_ODDS}-{MAX_ODDS}")
             continue
 
+        amount = get_bet_amount(conf)
+
         if demo:
             bal = load_virtual_balance()
-            if bal < MAX_BET_PER_MARKET:
+            if bal < amount:
                 await tg_send(f"⚠️ Saldo DEMO habis (${bal:.2f}). Reset via tombol.")
                 return
-            amount = MAX_BET_PER_MARKET
         else:
             bal = get_usdc_balance()
-            if bal < MAX_BET_PER_MARKET:
-                await tg_send(f"⚠️ pUSD tidak cukup: ${bal:.2f}")
+            if bal < amount:
+                await tg_send(f"⚠️ pUSD tidak cukup: ${bal:.2f} (butuh ${amount:.2f})")
                 return
-            amount = MAX_BET_PER_MARKET
 
         res = buy_outcome(token, amount)
         if res.get("success"):
