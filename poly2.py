@@ -31,17 +31,28 @@ GROQ_API_KEY              = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL                = "qwen/qwen3.8-27b"
 POLYMARKET_WALLET_KEY     = os.getenv("POLYMARKET_WALLET_KEY", "")
 POLYMARKET_FUNDER_ADDRESS = os.getenv("POLYMARKET_FUNDER_ADDRESS", "")
-POLYMARKET_RELAYER_API_KEY         = os.getenv("POLYMARKET_RELAYER_API_KEY") or ""
-POLYMARKET_RELAYER_API_KEY_ADDRESS = os.getenv("POLYMARKET_RELAYER_API_KEY_ADDRESS") or ""
-CLAIM_NOTIFY_EVERY_HOURS = 6   # ulangi notif "claim gagal" paling cepat tiap 6 jam
 
 BOT_IMAGE_URL = "https://i.ibb.co/KpS4ZD3R/file-0000000096888211b59a5bc34420ef0c.png"
 
-LIVE_HOURS       = 2
+LIVE_HOURS       = 4
 HOURS_TO_CLOSE   = 6
 FALLBACK_1_HOURS = 12
 FALLBACK_2_HOURS = 20
-TOP_MARKETS      = 10
+TOP_MARKETS      = 20
+
+# Esports (CS2) — diambil lewat /events, waktu pakai gameStartTime
+ESPORTS_SERIES_IDS = [
+    "10309",  # Dota 2
+    "10310",  # CS2
+    "10311",  # LoL
+    "10369",  # Valorant
+    "10426",  # Mobile Legends
+    "10429",  # LoL Wild Rift
+    "10430",  # Overwatch
+    "10431",  # PUBG
+    "10432",  # Rainbow Six Siege
+]
+ESPORTS_TAG_ID = "100639"  # tag umum esports
 
 SPORTS_KEYWORDS = [
     # Olahraga tanpa draw (aman)
@@ -95,15 +106,24 @@ MAX_SPREAD_PCT = 5.0  # skip kalau spread > 5%
 MIN_ODDS = 0.40
 MAX_ODDS = 0.60
 
-MIN_CONFIDENCE      = 60
-MAX_BET_PER_MARKET  = 1.0
+MIN_CONFIDENCE      = 65
+# Dynamic bet size berdasarkan confidence
+# 65-74% → $1, 75-79% → $2, 80%+ → $3
+
+def get_bet_amount(conf: int) -> float:
+    if conf >= 80:
+        return 3.0
+    elif conf >= 75:
+        return 2.0
+    else:
+        return 1.0
 EXIT_UPPER          = 0.99
 SCAN_INTERVAL_MENIT = 5
 MIN_USDC_BALANCE    = 5.0
 
-MAX_OPEN_POSITIONS     = 3
+MAX_OPEN_POSITIONS     = 10
 ENABLE_SELL            = True
-MAX_DAILY_LOSSES       = 3
+MAX_DAILY_LOSSES       = 7
 ALERT_BALANCE_DROP_PCT = 20
 
 VIRTUAL_START_BALANCE = 10.0
@@ -305,22 +325,8 @@ def daily_loss_exceeded() -> bool:
     return stats.get("losses", 0) >= MAX_DAILY_LOSSES
 
 
-def active_positions() -> dict:
-    """Posisi yang masih berjalan (BELUM menang/menunggu claim)."""
-    return {k: v for k, v in load_positions().items()
-            if v.get("status") != "PENDING_CLAIM"}
-
-
-def update_position(market_id: str, **fields):
-    pos = load_positions()
-    if market_id in pos:
-        pos[market_id].update(fields)
-        save_positions(pos)
-
-
 def can_open_new_position() -> bool:
-    # Posisi yang sudah menang & tinggal claim TIDAK memakai jatah slot
-    return len(active_positions()) < MAX_OPEN_POSITIONS
+    return len(load_positions()) < MAX_OPEN_POSITIONS
 
 
 def is_demo() -> bool:
@@ -547,8 +553,7 @@ async def build_status_text() -> str:
     lines = [
         "📊 <b>STATUS BOT</b>",
         f"Mode: <b>{mode}</b> | {active}",
-        f"Posisi terbuka: {len(active_positions())}/{MAX_OPEN_POSITIONS}"
-        f" | Menunggu claim: {len(positions) - len(active_positions())}",
+        f"Posisi terbuka: {len(positions)}/{MAX_OPEN_POSITIONS}",
         f"Total trade: {len(history)}",
         f"Kalah hari ini: {daily.get('losses', 0)}/{MAX_DAILY_LOSSES}",
     ]
@@ -571,9 +576,8 @@ async def build_status_text() -> str:
                     sisa = f" ⏳{h}j{m}m"
             except Exception:
                 pass
-        tag = " 🏆 MENANG, tunggu claim" if p.get("status") == "PENDING_CLAIM" else ""
         lines.append(
-            f"• {p['question'][:50]} — {p['outcome']} @ {p['entry_price']:.2f}{sisa}{tag}"
+            f"• {p['question'][:50]} — {p['outcome']} @ {p['entry_price']:.2f}{sisa}"
         )
     return "\n".join(lines)
 
@@ -780,18 +784,11 @@ async def telegram_poll_loop():
 def _get_poly_client():
     """Buat client SDK baru polymarket."""
     from polymarket import SecureClient, PRODUCTION
-    kwargs = dict(
+    return SecureClient.create(
         private_key=POLYMARKET_WALLET_KEY,
         wallet=POLYMARKET_FUNDER_ADDRESS or None,
         environment=PRODUCTION,
     )
-    if POLYMARKET_RELAYER_API_KEY and POLYMARKET_RELAYER_API_KEY_ADDRESS:
-        from polymarket import RelayerApiKey
-        kwargs["api_key"] = RelayerApiKey(
-            key=POLYMARKET_RELAYER_API_KEY,
-            address=POLYMARKET_RELAYER_API_KEY_ADDRESS,
-        )
-    return SecureClient.create(**kwargs)
 
 
 async def validate_wallet() -> tuple[bool, str]:
@@ -815,6 +812,59 @@ def _is_sports_market(question: str) -> bool:
     return any(kw in q for kw in SPORTS_KEYWORDS)
 
 
+def _parse_game_time(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")
+        ).astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+async def _fetch_esports_markets(hours: float) -> list[dict]:
+    """Ambil market esports yang gameStartTime-nya dalam `hours` jam ke depan."""
+    now        = datetime.now(timezone.utc)
+    limit_time = now + timedelta(hours=hours)
+    found: dict[str, dict] = {}
+    failed = False
+    async with httpx.AsyncClient(timeout=30) as c:
+        for series_id in ESPORTS_SERIES_IDS:
+            try:
+                offset = 0
+                while offset <= 1000:  # batas pengaman
+                    r = await c.get(f"{GAMMA_API}/events", params={
+                        "series_id": series_id,
+                        "tag_id":    ESPORTS_TAG_ID,
+                        "active":    "true",
+                        "closed":    "false",
+                        "limit":     100,
+                        "offset":    offset,
+                    })
+                    r.raise_for_status()
+                    data = r.json()
+                    if not data:
+                        break
+                    for event in data:
+                        for market in event.get("markets") or []:
+                            if market.get("closed"):
+                                continue
+                            game_time = _parse_game_time(market.get("gameStartTime"))
+                            if game_time is None:
+                                continue
+                            if now <= game_time <= limit_time:
+                                found[str(market.get("id"))] = market
+                    if len(data) < 100:
+                        break
+                    offset += 100
+            except Exception:
+                failed = True
+    if failed:
+        logger.error("❌ Gagal scan")
+    return list(found.values())
+
+
 async def _fetch_markets_in_window(hours: float, sports_only: bool = False) -> list[dict]:
     now   = datetime.now(timezone.utc)
     limit = min(TOP_MARKETS * 10, 200) if sports_only else min(TOP_MARKETS * 3, 100)
@@ -835,6 +885,11 @@ async def _fetch_markets_in_window(hours: float, sports_only: bool = False) -> l
     if sports_only:
         markets = [m for m in markets if _is_sports_market(m.get("question", ""))]
         logger.info(f"🔍 Filter sports: {len(markets)} market lolos")
+
+        # Tambahkan market esports (CS2) berdasarkan gameStartTime
+        esports  = await _fetch_esports_markets(hours)
+        esp_ids  = {str(m.get("id")) for m in esports}
+        markets  = esports + [m for m in markets if str(m.get("id")) not in esp_ids]
 
     return markets
 
@@ -898,7 +953,7 @@ async def get_top_markets() -> tuple[list[dict], str]:
 
         return [], "0 market"
     except Exception as e:
-        logger.error(f"❌ Gagal ambil market: {e}")
+        logger.error("❌ Gagal scan")
         return [], "error"
 
 
@@ -1053,24 +1108,24 @@ def sell_outcome(token_id: str, shares: float) -> dict:
 def redeem_position(market_id: str, condition_id: str) -> dict:
     if is_demo():
         return {"success": True, "dry_run": True, "note": "DEMO: claim disimulasikan"}
-    if not condition_id:
-        return {"success": False, "error": "conditionId kosong"}
-    if not (POLYMARKET_RELAYER_API_KEY and POLYMARKET_RELAYER_API_KEY_ADDRESS):
-        return {"success": False,
-                "error": "POLYMARKET_RELAYER_API_KEY / _ADDRESS belum diisi di .env"}
     try:
-        from polymarket.models import ConditionId
-        client = _get_poly_client()
-        handle = client.redeem_positions(condition_id=ConditionId(condition_id))
-        logger.info(f"📋 redeem response: {handle}")
-        tx = ""
-        try:
-            outcome = handle.wait()          # tunggu tx settle
-            tx = str(getattr(outcome, "transaction_hash", "") or "")
-        except AttributeError:
-            hashes = getattr(handle, "transactions_hashes", None)
-            tx = hashes[0] if hashes else ""
-        return {"success": True, "resp": handle, "tx_hash": tx}
+        # Pakai py_clob_client lama untuk redeem — tidak butuh Builder Key
+        from py_clob_client.client import ClobClient
+        from py_clob_client.constants import POLYGON
+        client = ClobClient(
+            host=CLOB_API,
+            key=POLYMARKET_WALLET_KEY,
+            chain_id=POLYGON,
+            signature_type=1,
+            funder=POLYMARKET_FUNDER_ADDRESS or None,
+        )
+        client.set_api_creds(client.create_or_derive_api_creds())
+        if hasattr(client, "redeem"):
+            resp    = client.redeem(condition_id=condition_id)
+            tx_hash = resp.get("transactionHash", "") if isinstance(resp, dict) else ""
+            logger.info(f"📋 redeem response: {resp}")
+            return {"success": True, "resp": resp, "tx_hash": tx_hash}
+        return {"success": False, "error": "redeem tidak tersedia"}
     except Exception as e:
         logger.error(f"❌ redeem error: {e}")
         return {"success": False, "error": str(e)}
@@ -1188,16 +1243,16 @@ async def manage_open_positions() -> int:
         return 0
     sold = 0
     demo = is_demo()
+    notif_data = _load_json("notif_cache.json", {})
 
     for market_id, pos in list(positions.items()):
         token_id = pos["token_id"]
+        cost     = float(pos.get("cost_usd", 1.0))
 
         status          = await get_market_status(market_id)
         resolved        = False
         winning_outcome = None
-        condition_id    = pos.get("condition_id", "")
         if status:
-            condition_id = status.get("conditionId", "") or condition_id
             closed = status.get("closed") or status.get("umaResolutionStatus") == "resolved"
             if closed:
                 raw_prices = status.get("outcomePrices", "[]")
@@ -1210,9 +1265,7 @@ async def manage_open_positions() -> int:
                     winning_outcome = "YES"
                 elif final_yes <= 0.01:
                     winning_outcome = "NO"
-                # Hanya anggap selesai kalau hasil sudah jelas (hindari salah KALAH
-                # saat market closed tapi belum resolve final)
-                resolved = winning_outcome is not None
+                resolved = True
 
         if resolved:
             won    = (winning_outcome == pos["outcome"])
@@ -1222,7 +1275,7 @@ async def manage_open_positions() -> int:
                     gain = shares * 1.0
                     bal  = load_virtual_balance() + gain
                     save_virtual_balance(bal)
-                    close_position(market_id, realized_pnl=gain - pos["cost_usd"],
+                    close_position(market_id, realized_pnl=gain - cost,
                                    exit_price=1.0, reason="MENANG")
                     sold += 1
                     await tg_send_photo(
@@ -1230,54 +1283,59 @@ async def manage_open_positions() -> int:
                         f"+${gain:.2f} → saldo ${bal:.2f}"
                     )
                 else:
-                    # 1) auto-claim (redeem gasless via Relayer key)
-                    res = redeem_position(market_id, condition_id)
-                    via = "CLAIM"
-                    exit_px = 1.0
+                    res = redeem_position(market_id, status.get("conditionId", ""))
                     if res.get("success"):
-                        gain    = shares * exit_px
+                        gain    = shares * 1.0
                         tx_link = _polygonscan_link(res.get("tx_hash", ""))
-                        close_position(market_id, realized_pnl=gain - pos["cost_usd"],
-                                       exit_price=exit_px, reason="MENANG")
+                        close_position(market_id, realized_pnl=gain - cost,
+                                       exit_price=1.0, reason="MENANG")
                         sold += 1
+                        # Hapus cache notif kalau berhasil
+                        notif_data.pop(f"notif_claim_{market_id}", None)
+                        _save_json("notif_cache.json", notif_data)
                         await tg_send_photo(
-                            f"🎉 <b>{via} BERHASIL</b>\n"
+                            f"🎉 <b>CLAIM BERHASIL</b>\n"
                             f"{pos['question'][:80]}\n+${gain:.2f}{tx_link}"
                         )
                     else:
-                        # Tandai MENUNGGU CLAIM: slot dibebaskan, dicoba lagi tiap siklus
-                        first_time = pos.get("status") != "PENDING_CLAIM"
-                        last_note  = pos.get("claim_notified_at")
-                        need_note  = first_time
-                        if not first_time and last_note:
-                            try:
-                                age = datetime.now(timezone.utc) - datetime.fromisoformat(last_note)
-                                need_note = age >= timedelta(hours=CLAIM_NOTIFY_EVERY_HOURS)
-                            except Exception:
-                                need_note = True
-                        fields = {"status": "PENDING_CLAIM", "condition_id": condition_id}
-                        if need_note:
-                            fields["claim_notified_at"] = datetime.now(timezone.utc).isoformat()
-                        update_position(market_id, **fields)
-                        if need_note:
+                        # Notif gagal claim HANYA SEKALI
+                        notif_key = f"notif_claim_{market_id}"
+                        if notif_key not in notif_data:
                             await tg_send(
-                                f"⏳ <b>MENANG — menunggu claim</b>\n"
+                                f"⚠️ <b>Claim gagal — lakukan manual</b>\n"
                                 f"{pos['question'][:80]}\n"
-                                f"Slot posisi sudah dibebaskan, bot coba claim lagi otomatis.\n"
-                                f"Penyebab: {str(res.get('error'))[:200]}"
+                                f"Setelah claim manual di Polymarket, posisi akan terhapus otomatis."
                             )
+                            notif_data[notif_key] = True
+                            _save_json("notif_cache.json", notif_data)
+
+                        # Cek apakah posisi sudah di-claim manual
+                        # Kalau market sudah closed tapi posisi tidak ada lagi di Polymarket → hapus
+                        try:
+                            poly_client = _get_poly_client()
+                            open_pos    = list(poly_client.list_positions())
+                            open_ids    = [str(p.asset_id) for p in open_pos]
+                            if token_id not in open_ids:
+                                close_position(market_id, realized_pnl=0.0,
+                                               exit_price=1.0, reason="MENANG")
+                                notif_data.pop(notif_key, None)
+                                _save_json("notif_cache.json", notif_data)
+                                await tg_send(
+                                    f"✅ Posisi sudah di-claim manual, dihapus dari tracking.\n"
+                                    f"{pos['question'][:60]}"
+                                )
+                        except Exception as e:
+                            logger.warning(f"⚠️ Cek posisi manual gagal: {e}")
             else:
-                close_position(market_id, realized_pnl=-pos["cost_usd"],
+                close_position(market_id, realized_pnl=-cost,
                                exit_price=0.0, reason="KALAH")
                 await tg_send_photo(
                     f"❌ <b>KALAH</b>\n{pos['question'][:80]}\n"
-                    f"-${pos['cost_usd']:.2f}"
+                    f"-${cost:.2f}"
                 )
             continue
 
-        if pos.get("status") == "PENDING_CLAIM":
-            continue  # belum ter-resolve lagi / tunggu siklus berikut
-
+        # Exit atas 0.99
         bid = get_best_bid(token_id)
         if bid is not None and bid >= EXIT_UPPER:
             shares = float(pos["shares"])
@@ -1285,25 +1343,37 @@ async def manage_open_positions() -> int:
                 gain = shares * bid
                 bal  = load_virtual_balance() + gain
                 save_virtual_balance(bal)
-                close_position(market_id, realized_pnl=gain - pos["cost_usd"],
+                close_position(market_id, realized_pnl=gain - cost,
                                exit_price=bid, reason="EXIT")
                 sold += 1
                 await tg_send_photo(
                     f"✅ <b>EXIT 0.99 (DEMO)</b>\n{pos['question'][:80]}\n"
-                    f"+${gain - pos['cost_usd']:+.2f} → saldo ${bal:.2f}"
+                    f"+${gain - cost:+.2f} → saldo ${bal:.2f}"
                 )
             else:
                 res = sell_outcome(token_id, shares)
                 if res.get("success"):
                     gain    = shares * bid
                     tx_link = _polygonscan_link(res.get("tx_hash", ""))
-                    close_position(market_id, realized_pnl=gain - pos["cost_usd"],
+                    close_position(market_id, realized_pnl=gain - cost,
                                    exit_price=bid, reason="EXIT")
                     sold += 1
+                    notif_data.pop(f"notif_sell_{market_id}", None)
+                    _save_json("notif_cache.json", notif_data)
                     await tg_send_photo(
                         f"✅ <b>JUAL 0.99</b>\n{pos['question'][:80]}\n"
-                        f"+${gain - pos['cost_usd']:+.2f}{tx_link}"
+                        f"+${gain - cost:+.2f}{tx_link}"
                     )
+                else:
+                    # Notif gagal jual HANYA SEKALI
+                    notif_key = f"notif_sell_{market_id}"
+                    if notif_key not in notif_data:
+                        await tg_send(
+                            f"⚠️ Gagal jual otomatis (no liquidity)\n"
+                            f"{pos['question'][:60]}\nTunggu market resolve."
+                        )
+                        notif_data[notif_key] = True
+                        _save_json("notif_cache.json", notif_data)
     return sold
 
 
@@ -1417,22 +1487,29 @@ async def run_cycle():
         if not token:
             continue
 
+        # Cek harga aktual dari CLOB sebelum beli
+        ask = get_best_ask(token)
+        if ask is None:
+            logger.info(f"⏭️ Skip — gagal ambil harga ask")
+            continue
+
+        # Validasi harga aktual dalam range 40-60%
+        if not (MIN_ODDS <= ask <= MAX_ODDS):
+            logger.info(f"⏭️ Skip — harga aktual {ask:.2f} di luar range {MIN_ODDS}-{MAX_ODDS}")
+            continue
+
+        amount = get_bet_amount(conf)
+
         if demo:
             bal = load_virtual_balance()
-            if bal < MAX_BET_PER_MARKET:
+            if bal < amount:
                 await tg_send(f"⚠️ Saldo DEMO habis (${bal:.2f}). Reset via tombol.")
                 return
-            amount = MAX_BET_PER_MARKET
-            ask    = m["yes_price"] if analysis["recommended_outcome"] == "YES" else m["no_price"]
         else:
             bal = get_usdc_balance()
-            if bal < MAX_BET_PER_MARKET:
-                await tg_send(f"⚠️ pUSD tidak cukup: ${bal:.2f}")
+            if bal < amount:
+                await tg_send(f"⚠️ pUSD tidak cukup: ${bal:.2f} (butuh ${amount:.2f})")
                 return
-            amount = MAX_BET_PER_MARKET
-            ask    = get_best_ask(token)
-            if ask is None:
-                continue
 
         res = buy_outcome(token, amount)
         if res.get("success"):
@@ -1448,7 +1525,7 @@ async def run_cycle():
                 f"🧠 {analysis.get('reasoning', '-')}{tx_link}"
             )
         else:
-            logger.error(f"❌ Beli gagal: {res.get('error')}")
+            logger.error("❌ Gagal beli")
         await asyncio.sleep(2)
 
 
@@ -1461,9 +1538,6 @@ async def main():
         raise RuntimeError("TELEGRAM_BOT_TOKEN belum diisi")
     if not GROQ_API_KEY or GROQ_API_KEY.startswith("ISI_"):
         raise RuntimeError("GROQ_API_KEY belum diisi")
-
-    if not (POLYMARKET_RELAYER_API_KEY and POLYMARKET_RELAYER_API_KEY_ADDRESS):
-        logger.warning("⚠️ POLYMARKET_RELAYER_API_KEY belum diisi — auto-claim akan gagal")
 
     state = load_state()
     state["active"] = False
