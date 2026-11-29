@@ -34,11 +34,11 @@ POLYMARKET_FUNDER_ADDRESS = os.getenv("POLYMARKET_FUNDER_ADDRESS", "")
 
 BOT_IMAGE_URL = "https://i.ibb.co/KpS4ZD3R/file-0000000096888211b59a5bc34420ef0c.png"
 
-LIVE_HOURS       = 2
+LIVE_HOURS       = 4
 HOURS_TO_CLOSE   = 6
 FALLBACK_1_HOURS = 12
 FALLBACK_2_HOURS = 20
-TOP_MARKETS      = 10
+TOP_MARKETS      = 40
 
 # Esports (CS2) — diambil lewat /events, waktu pakai gameStartTime
 ESPORTS_SERIES_IDS = [
@@ -110,7 +110,7 @@ MAX_SPREAD_PCT = 5.0  # skip kalau spread > 5%
 MIN_ODDS = 0.40
 MAX_ODDS = 0.60
 
-MIN_CONFIDENCE      = 65
+MIN_CONFIDENCE      = 70
 # Dynamic bet size berdasarkan confidence
 # 65-74% → $1, 75-79% → $2, 80%+ → $3
 
