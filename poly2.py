@@ -38,7 +38,7 @@ LIVE_HOURS       = 4
 HOURS_TO_CLOSE   = 6
 FALLBACK_1_HOURS = 12
 FALLBACK_2_HOURS = 20
-TOP_MARKETS      = 40
+TOP_MARKETS      = 20
 
 # Esports (CS2) — diambil lewat /events, waktu pakai gameStartTime
 ESPORTS_SERIES_IDS = [
@@ -104,13 +104,65 @@ SKIP_MARKET_KEYWORDS = [
     "spread", "total",
 ]
 
+# ── Kategori bot ───────────────────────────────────────────────
+SPORT_ONLY_KEYWORDS = [
+    "nfl", "nba", "nhl", "mlb",
+    "basketball", "baseball", "hockey", "tennis",
+    "ufc", "mma", "boxing",
+    "playoffs", "superbowl", "super bowl",
+    "championship", "final",
+]
+ESPORT_KEYWORDS = [k for k in SPORTS_KEYWORDS if k not in SPORT_ONLY_KEYWORDS]
+
+# Dicocokkan per KATA UTUH (regex), supaya "rain" tidak kena "Ukraine"
+CATEGORY_WORDS = {
+    "cuaca": [
+        "temperature", "weather", "rainfall", "precipitation", "snowfall",
+        "hurricane", "tropical storm", "celsius", "fahrenheit",
+    ],
+    "ekonomi": [
+        "fed", "fomc", "interest rate", "interest rates", "rate cut",
+        "rate hike", "cpi", "inflation", "gdp", "unemployment",
+        "jobs report", "nonfarm payrolls", "recession", "powell",
+    ],
+    "finance": [
+        "stock", "stocks", "s&p", "s&p 500", "spx", "nasdaq", "dow",
+        "dow jones", "russell", "gold", "silver", "oil", "crude", "wti",
+        "brent", "treasury", "ipo", "earnings", "market cap",
+        "nvda", "tsla", "aapl", "msft", "googl", "amzn",
+    ],
+    "bitcoin": [
+        "bitcoin", "btc", "ethereum", "eth", "ether", "solana", "sol",
+        "xrp", "dogecoin", "doge", "crypto", "cryptocurrency",
+    ],
+}
+CATEGORY_REGEX = {
+    name: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")\b", re.I)
+    for name, words in CATEGORY_WORDS.items()
+}
+
+CAT_NAMES = {
+    "sport":        "🏆 Sport",
+    "esport":       "🎮 Esport",
+    "cuaca":        "🌦️ Cuaca",
+    "ekonomi":      "🏛️ Ekonomi",
+    "finance":      "📈 Finance",
+    "bitcoin":      "₿ Bitcoin",
+    "esport_sport": "🎮🏆 Esport + Sport (bergantian)",
+    "all":          "🌐 Semua Kategori (bergantian)",
+}
+CAT_ROTATION = {
+    "esport_sport": ["esport", "sport"],
+    "all":          ["sport", "esport", "cuaca", "ekonomi", "finance", "bitcoin"],
+}
+
 # ── Max spread ─────────────────────────────────────────────────
 MAX_SPREAD_PCT = 5.0  # skip kalau spread > 5%
 
 MIN_ODDS = 0.40
 MAX_ODDS = 0.60
 
-MIN_CONFIDENCE      = 70
+MIN_CONFIDENCE      = 65
 # Dynamic bet size berdasarkan confidence
 # 65-74% → $1, 75-79% → $2, 80%+ → $3
 
@@ -409,7 +461,7 @@ def kb_mode_select():
 
 def kb_main():
     return [
-        [{"text": "▶️ MULAI TES",  "callback_data": "start"},
+        [{"text": "▶️ START BOT", "callback_data": "start"},
          {"text": "⏸️ STOP",       "callback_data": "stop"}],
         [{"text": "📊 STATUS",     "callback_data": "status"},
          {"text": "📈 PNL",        "callback_data": "pnl"}],
@@ -417,6 +469,28 @@ def kb_main():
          {"text": "📥 EXPORT CSV", "callback_data": "export"}],
         [{"text": "🔄 RESET",      "callback_data": "reset"},
          {"text": "🔀 GANTI MODE", "callback_data": "change_mode"}],
+    ]
+
+
+def kb_category():
+    return [
+        [{"text": "🏆 Sport",   "callback_data": "cat_sport"},
+         {"text": "🎮 Esport",  "callback_data": "cat_esport"}],
+        [{"text": "🌦️ Cuaca",   "callback_data": "cat_cuaca"},
+         {"text": "🏛️ Ekonomi", "callback_data": "cat_ekonomi"}],
+        [{"text": "📈 Finance", "callback_data": "cat_finance"},
+         {"text": "₿ Bitcoin",  "callback_data": "cat_bitcoin"}],
+        [{"text": "🎮🏆 Esport + Sport (bergantian)", "callback_data": "cat_esport_sport"}],
+        [{"text": "🌐 Semua Kategori (bergantian)",  "callback_data": "cat_all"}],
+        [{"text": "⬅️ KEMBALI", "callback_data": "back"}],
+    ]
+
+
+def kb_after_start():
+    return [
+        [{"text": "🔀 GANTI KATEGORI", "callback_data": "start"},
+         {"text": "⏸️ STOP",           "callback_data": "stop"}],
+        [{"text": "⬅️ KEMBALI",        "callback_data": "back"}],
     ]
 
 
@@ -472,23 +546,52 @@ async def handle_callback(data: str, cb_id: str, message_id: int):
         return
 
     if data == "start":
+        # START BOT → tampilkan pilihan kategori (belum menjalankan bot)
         if not state.get("mode"):
             await tg_answer_callback(cb_id, "⚠️ Pilih mode dulu")
             await tg_send("⚠️ Pilih mode dulu:", kb_mode_select())
             return
-        if state.get("mode") == "REAL":
+        await tg_answer_callback(cb_id, "Pilih kategori")
+        await tg_send(
+            "📂 <b>PILIH KATEGORI</b>\n\n"
+            "Esport + Sport dan Semua Kategori berganti tiap siklus.",
+            kb_category()
+        )
+        return
+
+    if data == "back":
+        await tg_answer_callback(cb_id, "Kembali")
+        await tg_send("↩️ <b>MENU UTAMA</b>\n\nPilih aksi:", kb_main())
+        return
+
+    if data.startswith("cat_"):
+        key = data[4:]
+        if key not in CAT_NAMES:
+            await tg_answer_callback(cb_id, "⚠️ Kategori tidak dikenal")
+            return
+        if not state.get("mode"):
+            await tg_answer_callback(cb_id, "⚠️ Pilih mode dulu")
+            await tg_send("⚠️ Pilih mode dulu:", kb_mode_select())
+            return
+        was_active = bool(state.get("active"))
+        if state.get("mode") == "REAL" and not was_active:
             ok, msg = await validate_wallet()
             if not ok:
                 await tg_answer_callback(cb_id, "❌ Wallet error")
                 await tg_send(f"❌ <b>Gagal koneksi wallet:</b>\n{msg}")
                 return
-        state["active"] = True
+        state["category"]  = key
+        state["cycle_idx"] = 0
+        state["active"]    = True
         save_state(state)
-        await tg_answer_callback(cb_id, "✅ Bot dimulai")
+        await tg_answer_callback(cb_id, "✅ Kategori dipilih")
+        title = "🔀 <b>KATEGORI DIGANTI</b>" if was_active else "🤖 <b>BOT DIMULAI</b>"
         await tg_send_photo(
-            f"🤖 <b>BOT DIMULAI</b>\n"
+            f"{title}\n"
             f"Scan & auto buy aktif.\n"
-            f"Mode: <b>{state['mode']}</b> | Min confidence: {MIN_CONFIDENCE}%"
+            f"Mode: <b>{state['mode']}</b> | Min confidence: {MIN_CONFIDENCE}%\n"
+            f"Kategori: <b>{CAT_NAMES[key]}</b>",
+            kb_after_start()
         )
         return
 
@@ -816,6 +919,32 @@ def _is_sports_market(question: str) -> bool:
     return any(kw in q for kw in SPORTS_KEYWORDS)
 
 
+def _in_category(question: str, cat: str) -> bool:
+    if cat == "sport":
+        q = question.lower()
+        return any(kw in q for kw in SPORT_ONLY_KEYWORDS)
+    if cat == "esport":
+        q = question.lower()
+        return any(kw in q for kw in ESPORT_KEYWORDS)
+    rx = CATEGORY_REGEX.get(cat)
+    return bool(rx and rx.search(question))
+
+
+def _next_category() -> str | None:
+    """Kategori untuk siklus ini; untuk mode bergantian, nomor siklus maju satu."""
+    state = load_state()
+    sel = state.get("category")
+    if not sel:
+        return None
+    rot = CAT_ROTATION.get(sel)
+    if not rot:
+        return sel if sel in CAT_NAMES else None
+    idx = int(state.get("cycle_idx", 0))
+    state["cycle_idx"] = idx + 1
+    save_state(state)
+    return rot[idx % len(rot)]
+
+
 def _parse_game_time(value) -> datetime | None:
     if not value:
         return None
@@ -872,9 +1001,10 @@ async def _fetch_esports_markets(hours: float) -> list[dict]:
     return list(found.values())
 
 
-async def _fetch_markets_in_window(hours: float, sports_only: bool = False) -> list[dict]:
+async def _fetch_markets_in_window(hours: float, sports_only: bool = False,
+                                   category: str | None = None) -> list[dict]:
     now   = datetime.now(timezone.utc)
-    limit = min(TOP_MARKETS * 10, 200) if sports_only else min(TOP_MARKETS * 3, 100)
+    limit = min(TOP_MARKETS * 10, 200) if (sports_only or category) else min(TOP_MARKETS * 3, 100)
     params = {
         "active":       "true",
         "closed":       "false",
@@ -889,7 +1019,14 @@ async def _fetch_markets_in_window(hours: float, sports_only: bool = False) -> l
         r.raise_for_status()
         markets = r.json()
 
-    if sports_only:
+    if category:
+        markets = [m for m in markets if _in_category(m.get("question", ""), category)]
+        if category == "esport":
+            esports = await _fetch_esports_markets(hours)
+            esp_ids = {str(m.get("id")) for m in esports}
+            markets = esports + [m for m in markets if str(m.get("id")) not in esp_ids]
+
+    elif sports_only:
         markets = [m for m in markets if _is_sports_market(m.get("question", ""))]
         logger.info(f"🔍 Filter sports: {len(markets)} market lolos")
 
@@ -939,6 +1076,24 @@ def _parse_market(m: dict) -> dict | None:
 
 async def get_top_markets() -> tuple[list[dict], str]:
     try:
+        cat = _next_category()
+        if cat:
+            nama = CAT_NAMES[cat]
+            for hours, label in [
+                (LIVE_HOURS,       f"⚡ {nama} ≤ {LIVE_HOURS} jam"),
+                (HOURS_TO_CLOSE,   f"{nama} ≤ {HOURS_TO_CLOSE} jam"),
+                (FALLBACK_1_HOURS, f"{nama} ≤ {FALLBACK_1_HOURS} jam"),
+                (FALLBACK_2_HOURS, f"{nama} ≤ {FALLBACK_2_HOURS} jam"),
+            ]:
+                markets = await _fetch_markets_in_window(hours, category=cat)
+                result  = [p for p in (_parse_market(m) for m in markets) if p][:TOP_MARKETS]
+                if result:
+                    for p in result:
+                        p["kategori"] = cat
+                    logger.info(f"✅ {len(result)} market ditemukan ({label})")
+                    return result, label
+            return [], "0 market"
+
         for hours, label in [
             (LIVE_HOURS,       f"⚡ Live ≤ {LIVE_HOURS} jam"),
             (HOURS_TO_CLOSE,   f"🏆 Olahraga ≤ {HOURS_TO_CLOSE} jam"),
@@ -1169,7 +1324,10 @@ async def get_news(query: str, max_items: int = 4) -> str:
 
 async def analyze_market(market: dict) -> dict:
     news   = await get_news(market["question"])
-    prompt = f"""Kamu adalah analis prediction market sports profesional.
+    kat_nama = CAT_NAMES.get(market.get("kategori"), "Umum")
+    prompt = f"""Kamu adalah analis prediction market profesional.
+
+KATEGORI: {kat_nama}
 
 PERTANYAAN: {market['question']}
 BERAKHIR: {market.get('end_date') or '?'}
@@ -1179,7 +1337,7 @@ BERITA (bisa kosong):
 {news}
 
 CARA ANALISIS:
-1. Analisis KONTEKS pertanyaan — siapa yang lebih mungkin menang/terjadi berdasarkan pengetahuan tim, pemain, liga
+1. Analisis KONTEKS pertanyaan — siapa/apa yang lebih mungkin menang/terjadi berdasarkan pengetahuan tim, pemain, liga, data cuaca, data ekonomi, harga aset, atau tren sesuai kategori
 2. Harga pasar adalah PETUNJUK saja, bukan penentu utama — cari value bet (beli yang underpriced)
 3. Contoh: Cruz Azul tim kuat main kandang → pilih YES meski YES hanya 44¢
 4. Contoh: Pemain biasa diminta cetak 3 gol → pilih NO meski NO sudah 80¢
