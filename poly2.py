@@ -34,11 +34,11 @@ POLYMARKET_FUNDER_ADDRESS = os.getenv("POLYMARKET_FUNDER_ADDRESS", "")
 
 BOT_IMAGE_URL = "https://i.ibb.co/KpS4ZD3R/file-0000000096888211b59a5bc34420ef0c.png"
 
-LIVE_HOURS       = 4
+LIVE_HOURS       = 2
 HOURS_TO_CLOSE   = 6
 FALLBACK_1_HOURS = 12
 FALLBACK_2_HOURS = 20
-TOP_MARKETS      = 20
+TOP_MARKETS      = 10
 
 # Esports (CS2) — diambil lewat /events, waktu pakai gameStartTime
 ESPORTS_SERIES_IDS = [
@@ -154,6 +154,13 @@ CAT_NAMES = {
 CAT_ROTATION = {
     "esport_sport": ["esport", "sport"],
     "all":          ["sport", "esport", "cuaca", "ekonomi", "finance", "bitcoin"],
+}
+
+# Tag Polymarket per kategori (cuaca belum pakai tag, masih lewat keyword)
+CATEGORY_TAG_IDS = {
+    "ekonomi": ["100328"],            # economy
+    "finance": ["120", "102849"],     # finance, sp-500
+    "bitcoin": ["21"],                # crypto
 }
 
 # ── Max spread ─────────────────────────────────────────────────
@@ -1001,6 +1008,48 @@ async def _fetch_esports_markets(hours: float) -> list[dict]:
     return list(found.values())
 
 
+async def _fetch_tag_markets(tag_ids: list[str], hours: float) -> list[dict]:
+    """Ambil market dari event ber-tag tertentu yang berakhir dalam `hours` jam."""
+    now        = datetime.now(timezone.utc)
+    limit_time = now + timedelta(hours=hours)
+    found: dict[str, dict] = {}
+    failed = False
+    async with httpx.AsyncClient(timeout=30) as c:
+        for tag_id in tag_ids:
+            try:
+                offset = 0
+                while offset <= 1000:  # batas pengaman
+                    r = await c.get(f"{GAMMA_API}/events", params={
+                        "tag_id":       tag_id,
+                        "active":       "true",
+                        "closed":       "false",
+                        "end_date_min": _iso_z(now),
+                        "end_date_max": _iso_z(limit_time),
+                        "limit":        100,
+                        "offset":       offset,
+                    })
+                    r.raise_for_status()
+                    data = r.json()
+                    if not data:
+                        break
+                    for event in data:
+                        for market in event.get("markets") or []:
+                            if market.get("closed"):
+                                continue
+                            end = _parse_game_time(market.get("endDate"))
+                            if end is None or not (now <= end <= limit_time):
+                                continue
+                            found[str(market.get("id"))] = market
+                    if len(data) < 100:
+                        break
+                    offset += 100
+            except Exception:
+                failed = True
+    if failed:
+        logger.error("❌ Gagal scan")
+    return list(found.values())
+
+
 async def _fetch_markets_in_window(hours: float, sports_only: bool = False,
                                    category: str | None = None) -> list[dict]:
     now   = datetime.now(timezone.utc)
@@ -1025,6 +1074,11 @@ async def _fetch_markets_in_window(hours: float, sports_only: bool = False,
             esports = await _fetch_esports_markets(hours)
             esp_ids = {str(m.get("id")) for m in esports}
             markets = esports + [m for m in markets if str(m.get("id")) not in esp_ids]
+        tag_ids = CATEGORY_TAG_IDS.get(category)
+        if tag_ids:
+            tagged  = await _fetch_tag_markets(tag_ids, hours)
+            tag_set = {str(m.get("id")) for m in tagged}
+            markets = tagged + [m for m in markets if str(m.get("id")) not in tag_set]
 
     elif sports_only:
         markets = [m for m in markets if _is_sports_market(m.get("question", ""))]
@@ -1092,7 +1146,7 @@ async def get_top_markets() -> tuple[list[dict], str]:
                         p["kategori"] = cat
                     logger.info(f"✅ {len(result)} market ditemukan ({label})")
                     return result, label
-            return [], "0 market"
+            return [], nama
 
         for hours, label in [
             (LIVE_HOURS,       f"⚡ Live ≤ {LIVE_HOURS} jam"),
@@ -1171,15 +1225,57 @@ def get_best_bid(token_id: str) -> float | None:
         return None
 
 
-def get_best_ask(token_id: str) -> float | None:
+def get_book_prices(token_id: str, amount_usd: float | None = None) -> dict | None:
+    """Ask/bid asli dari order book + estimasi harga isi untuk `amount_usd`."""
     try:
         import httpx as _h
-        r = _h.get(f"{CLOB_API}/price",
-                   params={"token_id": token_id, "side": "BUY"}, timeout=10)
-        return float(r.json().get("price", 0))
+        r = _h.get(f"{CLOB_API}/book", params={"token_id": token_id}, timeout=10)
+        r.raise_for_status()
+        book = r.json()
+        asks = sorted((float(x["price"]), float(x["size"])) for x in book.get("asks") or [])
+        bids = sorted(((float(x["price"]), float(x["size"])) for x in book.get("bids") or []),
+                      reverse=True)
+        if not asks:
+            return None
+        out = {"ask": asks[0][0], "bid": bids[0][0] if bids else 0.0,
+               "worst": None, "avg": None}
+        if amount_usd:
+            remaining, spent, shares, worst = float(amount_usd), 0.0, 0.0, None
+            for price, size in asks:
+                take = min(remaining, price * size)
+                if take <= 0:
+                    continue
+                spent    += take
+                shares   += take / price
+                remaining -= take
+                worst     = price
+                if remaining <= 1e-9:
+                    break
+            if remaining <= 1e-6 and shares > 0:
+                out["worst"] = worst
+                out["avg"]   = spent / shares
+        return out
     except Exception as e:
         logger.error(f"❌ get_best_ask error: {e}")
         return None
+
+
+def get_best_ask(token_id: str) -> float | None:
+    info = get_book_prices(token_id)
+    return info["ask"] if info else None
+
+
+def _fill_price(res: dict, fallback: float) -> float:
+    """Harga isi sebenarnya (dibayar / share diterima); fallback ke estimasi."""
+    try:
+        o = res.get("order")
+        making = float(getattr(o, "making_amount", 0) or 0)
+        taking = float(getattr(o, "taking_amount", 0) or 0)
+        if making > 0 and taking > 0 and 0 < making / taking < 1:
+            return making / taking
+    except Exception:
+        pass
+    return fallback
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1196,11 +1292,9 @@ def buy_outcome(token_id: str, amount_usd: float) -> dict:
             return {"success": False, "error": "Minimal $1 per order"}
 
         # Cek spread dulu sebelum beli
-        import httpx as _h
-        r = _h.get(f"{CLOB_API}/price", params={"token_id": token_id, "side": "BUY"}, timeout=10)
-        ask = float(r.json().get("price", 0)) if r.status_code == 200 else 0
-        r2  = _h.get(f"{CLOB_API}/price", params={"token_id": token_id, "side": "SELL"}, timeout=10)
-        bid = float(r2.json().get("price", 0)) if r2.status_code == 200 else 0
+        info = get_book_prices(token_id)
+        ask  = info["ask"] if info else 0
+        bid  = info["bid"] if info else 0
 
         if ask > 0 and bid > 0:
             spread_pct = (ask - bid) / ask * 100
@@ -1630,7 +1724,7 @@ async def run_cycle():
     await manage_open_positions()
     markets, label = await get_top_markets()
     if not markets:
-        logger.info("💤 Tidak ada market di window.")
+        logger.info(f"💤 Tidak ada market — {label}")
         return
 
     demo = is_demo()
@@ -1665,6 +1759,15 @@ async def run_cycle():
 
         amount = get_bet_amount(conf)
 
+        # Estimasi harga isi dari order book (jangan beli kalau menyapu di atas batas)
+        book = get_book_prices(token, amount)
+        if not book or book["worst"] is None:
+            logger.info("⏭️ Skip — likuiditas order book kurang")
+            continue
+        if book["worst"] > MAX_ODDS:
+            logger.info(f"⏭️ Skip — estimasi isi {book['worst']:.2f} di atas {MAX_ODDS}")
+            continue
+
         if demo:
             bal = load_virtual_balance()
             if bal < amount:
@@ -1678,14 +1781,15 @@ async def run_cycle():
 
         res = buy_outcome(token, amount)
         if res.get("success"):
+            fill = _fill_price(res, book["avg"])
             if demo:
                 save_virtual_balance(load_virtual_balance() - amount)
-            record_buy(m, analysis["recommended_outcome"], token, amount, ask)
+            record_buy(m, analysis["recommended_outcome"], token, amount, fill)
             tx_link = _polygonscan_link(res.get("tx_hash", "")) if not demo else ""
             await tg_send_photo(
                 f"🛒 <b>BELI {'DEMO' if demo else 'REAL'}</b> [{label}]\n"
                 f"📌 {m['question'][:90]}\n"
-                f"🎯 {analysis['recommended_outcome']} @ {ask:.2f} — ${amount:.2f}\n"
+                f"🎯 {analysis['recommended_outcome']} @ {fill:.2f} — ${amount:.2f}\n"
                 f"📊 Confidence: {conf}%\n"
                 f"🧠 {analysis.get('reasoning', '-')}{tx_link}"
             )
