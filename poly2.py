@@ -34,11 +34,11 @@ POLYMARKET_FUNDER_ADDRESS = os.getenv("POLYMARKET_FUNDER_ADDRESS", "")
 
 BOT_IMAGE_URL = "https://i.ibb.co/KpS4ZD3R/file-0000000096888211b59a5bc34420ef0c.png"
 
-LIVE_HOURS       = 4
+LIVE_HOURS       = 2
 HOURS_TO_CLOSE   = 6
 FALLBACK_1_HOURS = 12
 FALLBACK_2_HOURS = 20
-TOP_MARKETS      = 30
+TOP_MARKETS      = 10
 
 # Esports (CS2) — diambil lewat /events, waktu pakai gameStartTime
 ESPORTS_SERIES_IDS = [
@@ -937,6 +937,25 @@ def _in_category(question: str, cat: str) -> bool:
     return bool(rx and rx.search(question))
 
 
+ANALYZED_TTL_MENIT = 15
+_ANALYZED: dict[str, float] = {}
+
+
+def _recently_analyzed(market_id: str) -> bool:
+    import time as _t
+    t = _ANALYZED.get(market_id)
+    return t is not None and (_t.time() - t) < ANALYZED_TTL_MENIT * 60
+
+
+def _mark_analyzed(market_id: str):
+    import time as _t
+    now = _t.time()
+    _ANALYZED[market_id] = now
+    if len(_ANALYZED) > 2000:  # bersihkan yang sudah lewat TTL
+        for k in [k for k, v in _ANALYZED.items() if now - v >= ANALYZED_TTL_MENIT * 60]:
+            _ANALYZED.pop(k, None)
+
+
 def _next_category() -> str | None:
     """Kategori untuk siklus ini; untuk mode bergantian, nomor siklus maju satu."""
     state = load_state()
@@ -1140,7 +1159,7 @@ async def get_top_markets() -> tuple[list[dict], str]:
                 (FALLBACK_2_HOURS, f"{nama} ≤ {FALLBACK_2_HOURS} jam"),
             ]:
                 markets = await _fetch_markets_in_window(hours, category=cat)
-                result  = [p for p in (_parse_market(m) for m in markets) if p][:TOP_MARKETS]
+                result  = [p for p in (_parse_market(m) for m in markets) if p and not _recently_analyzed(p["id"])][:TOP_MARKETS]
                 if result:
                     for p in result:
                         p["kategori"] = cat
@@ -1155,13 +1174,13 @@ async def get_top_markets() -> tuple[list[dict], str]:
             (FALLBACK_2_HOURS, f"🏆 Olahraga ≤ {FALLBACK_2_HOURS} jam"),
         ]:
             markets = await _fetch_markets_in_window(hours, sports_only=True)
-            result  = [p for p in (_parse_market(m) for m in markets) if p][:TOP_MARKETS]
+            result  = [p for p in (_parse_market(m) for m in markets) if p and not _recently_analyzed(p["id"])][:TOP_MARKETS]
             if result:
                 logger.info(f"✅ {len(result)} market ditemukan ({label})")
                 return result, label
 
         markets = await _fetch_markets_in_window(FALLBACK_2_HOURS, sports_only=False)
-        result  = [p for p in (_parse_market(m) for m in markets) if p][:TOP_MARKETS]
+        result  = [p for p in (_parse_market(m) for m in markets) if p and not _recently_analyzed(p["id"])][:TOP_MARKETS]
         if result:
             label = f"🌐 Semua kategori ≤ {FALLBACK_2_HOURS} jam"
             logger.info(f"⚠️ Fallback: {len(result)} market")
@@ -1361,30 +1380,95 @@ def sell_outcome(token_id: str, shares: float) -> dict:
         return {"success": False, "error": err}
 
 
+_REDEEM_LOGGED: set = set()
+
+
+def _redeem_ok(resp) -> bool:
+    if resp is None:
+        return False
+    if isinstance(resp, dict):
+        if resp.get("success") is False or resp.get("error") or resp.get("errorMsg"):
+            return False
+    return True
+
+
+def _redeem_tx(resp) -> str:
+    if isinstance(resp, dict):
+        return str(resp.get("transactionHash") or resp.get("tx_hash") or resp.get("txHash") or "")
+    for attr in ("transaction_hash", "tx_hash", "transactionHash"):
+        v = getattr(resp, attr, None)
+        if v:
+            return str(v)
+    return ""
+
+
 def redeem_position(market_id: str, condition_id: str) -> dict:
     if is_demo():
         return {"success": True, "dry_run": True, "note": "DEMO: claim disimulasikan"}
+    if not condition_id:
+        return {"success": False, "error": "conditionId kosong"}
+    import inspect
+    errors = []
+
+    # 1) SDK baru (polymarket): cari method redeem yang cocok
+    client = None
     try:
-        # Pakai py_clob_client lama untuk redeem — tidak butuh Builder Key
+        client = _get_poly_client()
+        for name in ("redeem", "redeem_positions", "redeem_position"):
+            fn = getattr(client, name, None)
+            if not callable(fn):
+                continue
+            params = inspect.signature(fn).parameters
+            if "condition_id" in params:
+                kw = {"condition_id": condition_id}
+            elif "conditionId" in params:
+                kw = {"conditionId": condition_id}
+            else:
+                errors.append(f"{name}{inspect.signature(fn)}")
+                continue
+            others = [n for n, q in params.items()
+                      if n not in kw and q.default is q.empty
+                      and q.kind in (q.POSITIONAL_OR_KEYWORD, q.KEYWORD_ONLY)]
+            if others:
+                errors.append(f"{name}{inspect.signature(fn)}")
+                continue
+            resp = fn(**kw)
+            if _redeem_ok(resp):
+                logger.info(f"📋 redeem response: {resp}")
+                return {"success": True, "resp": resp, "tx_hash": _redeem_tx(resp)}
+            errors.append(f"{name}: {resp}")
+    except Exception as e:
+        errors.append(f"sdk: {e}")
+
+    # 2) py_clob_client lama (kalau tersedia)
+    try:
         from py_clob_client.client import ClobClient
         from py_clob_client.constants import POLYGON
-        client = ClobClient(
+        old = ClobClient(
             host=CLOB_API,
             key=POLYMARKET_WALLET_KEY,
             chain_id=POLYGON,
             signature_type=1,
             funder=POLYMARKET_FUNDER_ADDRESS or None,
         )
-        client.set_api_creds(client.create_or_derive_api_creds())
-        if hasattr(client, "redeem"):
-            resp    = client.redeem(condition_id=condition_id)
-            tx_hash = resp.get("transactionHash", "") if isinstance(resp, dict) else ""
-            logger.info(f"📋 redeem response: {resp}")
-            return {"success": True, "resp": resp, "tx_hash": tx_hash}
-        return {"success": False, "error": "redeem tidak tersedia"}
+        old.set_api_creds(old.create_or_derive_api_creds())
+        if hasattr(old, "redeem"):
+            resp = old.redeem(condition_id=condition_id)
+            if _redeem_ok(resp):
+                logger.info(f"📋 redeem response: {resp}")
+                return {"success": True, "resp": resp, "tx_hash": _redeem_tx(resp)}
+            errors.append(f"clob: {resp}")
     except Exception as e:
-        logger.error(f"❌ redeem error: {e}")
-        return {"success": False, "error": str(e)}
+        errors.append(f"clob: {e}")
+
+    if not errors and client is not None:
+        names = [n for n in dir(client) if "redeem" in n.lower() or "claim" in n.lower()]
+        errors.append(f"tidak ada method redeem di SDK (mirip: {names})")
+    err = "; ".join(errors)[:300] or "redeem gagal"
+    if condition_id not in _REDEEM_LOGGED:   # log sekali per market
+        _REDEEM_LOGGED.add(condition_id)
+        logger.error(f"❌ redeem gagal: {err}")
+    return {"success": False, "error": err}
 
 
 def _polygonscan_link(tx_hash) -> str:
@@ -1444,17 +1528,26 @@ Balas HANYA satu baris JSON valid, tanpa teks lain, tanpa backtick:
 
     try:
         async with httpx.AsyncClient(timeout=30) as c:
-            r = await c.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}",
-                         "Content-Type": "application/json"},
-                json={
-                    "model":       GROQ_MODEL,
-                    "messages":    [{"role": "user", "content": prompt}],
-                    "temperature": 0.1,
-                    "max_tokens":  200,
-                }
-            )
+            for attempt in range(3):
+                r = await c.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {GROQ_API_KEY}",
+                             "Content-Type": "application/json"},
+                    json={
+                        "model":       GROQ_MODEL,
+                        "messages":    [{"role": "user", "content": prompt}],
+                        "temperature": 0.1,
+                        "max_tokens":  200,
+                    }
+                )
+                if r.status_code == 429 and attempt < 2:
+                    try:
+                        wait = float(r.headers.get("retry-after", 10))
+                    except (TypeError, ValueError):
+                        wait = 10
+                    await asyncio.sleep(min(max(wait, 1), 30))
+                    continue
+                break
             r.raise_for_status()
             raw = r.json()["choices"][0]["message"]["content"].strip()
 
@@ -1485,9 +1578,13 @@ Balas HANYA satu baris JSON valid, tanpa teks lain, tanpa backtick:
         return result
 
     except Exception as e:
-        logger.error(f"❌ Groq error: {e}")
+        if "429" in str(e):
+            logger.error("❌ Groq 429 (batas permintaan)")
+        else:
+            logger.error(f"❌ Groq error: {e}")
         return {"signal": "SKIP", "confidence": 0,
-                "recommended_outcome": "SKIP", "recommended_token": None}
+                "recommended_outcome": "SKIP", "recommended_token": None,
+                "error": True}
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1514,17 +1611,20 @@ async def manage_open_positions() -> int:
         if status:
             closed = status.get("closed") or status.get("umaResolutionStatus") == "resolved"
             if closed:
-                raw_prices = status.get("outcomePrices", "[]")
-                prices     = json.loads(raw_prices) if isinstance(raw_prices, str) else raw_prices
                 try:
-                    final_yes = float(prices[0])
+                    raw_prices = status.get("outcomePrices", "[]")
+                    prices     = json.loads(raw_prices) if isinstance(raw_prices, str) else raw_prices
+                    final_yes  = float(prices[0])
                 except Exception:
-                    final_yes = 0.5
-                if final_yes >= 0.99:
+                    final_yes  = None
+                # Dianggap selesai hanya kalau pemenang jelas (>=0.99 / <=0.01).
+                # Kalau belum jelas (belum resolve / dibatalkan), tunggu — jangan dianggap kalah.
+                if final_yes is not None and final_yes >= 0.99:
                     winning_outcome = "YES"
-                elif final_yes <= 0.01:
+                    resolved = True
+                elif final_yes is not None and final_yes <= 0.01:
                     winning_outcome = "NO"
-                resolved = True
+                    resolved = True
 
         if resolved:
             won    = (winning_outcome == pos["outcome"])
@@ -1730,14 +1830,18 @@ async def run_cycle():
     demo = is_demo()
     for m in markets:
         if already_held(m["id"]):
+            _mark_analyzed(m["id"])
             continue
         if team_already_held(m["question"]):
+            _mark_analyzed(m["id"])
             continue
         if not can_open_new_position():
             break
 
-        await asyncio.sleep(2)  # delay agar Google News tidak 429
+        await asyncio.sleep(3)  # delay agar Google News / Groq tidak 429
         analysis = await analyze_market(m)
+        if not analysis.get("error"):
+            _mark_analyzed(m["id"])
         sig      = analysis.get("signal", "SKIP")
         conf     = int(analysis.get("confidence", 0) or 0)
         if sig == "SKIP" or conf < MIN_CONFIDENCE:
