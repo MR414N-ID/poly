@@ -186,6 +186,7 @@ MIN_USDC_BALANCE    = 5.0
 
 MAX_OPEN_POSITIONS     = 30
 ENABLE_SELL            = True
+ENABLE_AUTO_SELL       = False  # False = tahan sampai resolve & claim, tidak jual di 0.99
 MAX_DAILY_LOSSES       = 10
 ALERT_BALANCE_DROP_PCT = 20
 
@@ -1694,7 +1695,9 @@ async def manage_open_positions() -> int:
                 )
             continue
 
-        # Exit atas 0.99
+        # Exit atas 0.99 (dimatikan kalau ENABLE_AUTO_SELL = False)
+        if not ENABLE_AUTO_SELL:
+            continue
         bid = get_best_bid(token_id)
         if bid is not None and bid >= EXIT_UPPER:
             shares = float(pos["shares"])
