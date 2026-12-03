@@ -323,9 +323,15 @@ def _extract_team_keys(question: str) -> list[str]:
         "and", "or", "for", "with", "draw", "win", "both", "teams", "score",
         "halftime", "half", "first", "second", "spread", "leading", "will",
         "1h", "2h", "ld", "ft", "ml", "over", "under", "point", "points",
+        # nama game esports, bulan, dan kata umum (bukan nama tim)
+        "counter", "strike", "valorant", "dota", "overwatch", "pubg", "league", "legends",
+        "january", "february", "march", "april", "may", "june", "july", "august",
+        "september", "october", "november", "december",
+        "winner", "match", "game", "bo1", "bo3", "bo5",
     }
-    words = question.lower().replace("?", "").replace(":", "").replace("-", " ").split()
-    return [w for w in words if len(w) >= 3 and w not in SKIP_WORDS]
+    q = re.sub(r"\([^)]*\)", " ", question.lower())
+    words = q.replace("?", "").replace(":", "").replace("-", " ").split()
+    return [w for w in words if len(w) >= 3 and not w.isdigit() and w not in SKIP_WORDS]
 
 
 def team_already_held(question: str) -> bool:
@@ -336,7 +342,6 @@ def team_already_held(question: str) -> bool:
     for pos in positions.values():
         existing_keys = set(_extract_team_keys(pos.get("question", "")))
         if len(new_keys & existing_keys) >= 2:
-            logger.info(f"⏭️ Skip duplikat tim: '{question[:50]}'")
             return True
     return False
 
@@ -1994,7 +1999,7 @@ async def run_batch(cat: str, sel: str) -> int:
         if already_held(m["id"]):
             _mark_analyzed(m["id"])
             continue
-        if team_already_held(m["question"]):
+        if cat in ("sport", "esport") and team_already_held(m["question"]):
             _mark_analyzed(m["id"])
             continue
         if not can_open_new_position():
