@@ -168,6 +168,12 @@ MARKET_DELAY_DETIK = 8     # jeda sebelum tiap analisis
 SKIP_ROTASI        = 3     # market yang sudah dianalisis dilewati 3 putaran penuh
 MANAGE_EVERY_DETIK = 300   # cek posisi / claim / laporan tiap 5 menit
 SINGLE_REST_MENIT  = 30    # istirahat antar batch kalau hanya 1 kategori dipilih
+TREND_BINANCE      = True  # Up/Down kripto (BTC/ETH/SOL) dianalisis lewat Binance + Chainlink; Up/Down lain dibuang
+TREND_MIN_EDGE     = 0.08  # selisih minimum peluang hitungan vs harga ask (+0.04 kalau tanpa Chainlink)
+TREND_DRIFT_K      = 0.05  # bobot indikator tren pada peluang (kecil)
+BINANCE_BASE       = "https://data-api.binance.vision"
+CHAINLINK_WS       = "wss://ws-live-data.polymarket.com"
+TREND_LOG_FILE     = "trend_log.csv"   # log keputusan trend (tidak ke layar)
 
 # Pemetaan kunci per kelompok (kuncinya diisi di blok config paling atas)
 GROQ_KEYS_BY_GROUP = {
@@ -1158,6 +1164,12 @@ def _parse_market(m: dict) -> dict | None:
         yes = float(prices[0])
         if not (MIN_ODDS <= yes <= MAX_ODDS):
             return None
+        outs = m.get("outcomes", "[]")
+        if isinstance(outs, str):
+            try:
+                outs = json.loads(outs)
+            except (ValueError, TypeError):
+                outs = []
         tokens = m.get("clobTokenIds", "[]")
         if isinstance(tokens, str):
             tokens = json.loads(tokens)
@@ -1173,6 +1185,7 @@ def _parse_market(m: dict) -> dict | None:
             "end_date":  m.get("endDate", ""),
             "token_yes": tokens[0],
             "token_no":  tokens[1],
+            "outcomes":  [str(x) for x in outs] if isinstance(outs, list) else [],
         }
     except (ValueError, IndexError, TypeError, json.JSONDecodeError):
         return None
@@ -1980,13 +1993,530 @@ async def _sleep_active(seconds: float, sel=None):
         await asyncio.sleep(min(5, max(0.1, end - asyncio.get_event_loop().time())))
 
 
+# ═══════════════════════════════════════════════════════════════
+#  TREND KRIPTO: BINANCE + CHAINLINK  (market "Up or Down")
+#  Alur: hitung dulu dari data harga langsung -> Groq menyetujui.
+#  Selain BTC/ETH/SOL (emas, minyak, gas, dll) market "Up or Down" dibuang.
+# ═══════════════════════════════════════════════════════════════
+
+import math
+import time as _time
+from collections import deque
+
+_TREND_ASSETS = [
+    (re.compile(r"\b(?:bitcoin|btc)\b", re.I),  "BTCUSDT", "btc/usd"),
+    (re.compile(r"\b(?:ethereum|eth)\b", re.I), "ETHUSDT", "eth/usd"),
+    (re.compile(r"\b(?:solana|sol)\b", re.I),   "SOLUSDT", "sol/usd"),
+]
+_TIME_RANGE   = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*-\s*(\d{1,2})(?::(\d{2}))?\s*([ap]m)", re.I)
+_TIME_SINGLE  = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*et\b", re.I)
+_TREND_WINDOWS = {5, 15, 30, 60, 240}
+
+
+def _trend_asset(question: str):
+    for rx, sym, cl in _TREND_ASSETS:
+        if rx.search(question or ""):
+            return sym, cl
+    return None
+
+
+def _trend_kind(market: dict):
+    """None = market biasa | 'trend' = Up/Down kripto (jalur Binance) | 'drop' = Up/Down lain (dibuang)."""
+    q = market.get("question", "")
+    if "up or down" not in q.lower():
+        return None
+    if TREND_BINANCE and _trend_asset(q):
+        return "trend"
+    return "drop"
+
+
+def _to_min(h, m, ap) -> int:
+    h = int(h) % 12
+    if ap.lower() == "pm":
+        h += 12
+    return h * 60 + int(m or 0)
+
+
+def _window_minutes(question: str):
+    """Durasi window dari judul, mis. '6:00AM-6:15AM' = 15. None kalau tidak terbaca."""
+    r = _TIME_RANGE.search(question or "")
+    if r:
+        d = (_to_min(r.group(4), r.group(5), r.group(6)) - _to_min(r.group(1), r.group(2), r.group(3))) % 1440
+        return d if d in _TREND_WINDOWS else None
+    if _TIME_SINGLE.search(question or ""):
+        return 60
+    return None
+
+
+# ── Indikator ────────────────────────────────────────────────
+
+def _sgn(x):
+    return 1 if x > 0 else -1 if x < 0 else 0
+
+
+def _clip(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def _ema_series(values, period):
+    if len(values) < period:
+        return []
+    k = 2 / (period + 1)
+    e = sum(values[:period]) / period
+    out = [e]
+    for v in values[period:]:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+def _ema_last(values, period):
+    s = _ema_series(values, period)
+    return s[-1] if s else None
+
+
+def _rsi(values, period=14):
+    if len(values) <= period:
+        return None
+    ch = [values[i] - values[i - 1] for i in range(1, len(values))]
+    g = [max(x, 0) for x in ch]
+    l = [max(-x, 0) for x in ch]
+    ag = sum(g[:period]) / period
+    al = sum(l[:period]) / period
+    for i in range(period, len(g)):
+        ag = (ag * (period - 1) + g[i]) / period
+        al = (al * (period - 1) + l[i]) / period
+    if al == 0:
+        return 100.0
+    return 100 - 100 / (1 + ag / al)
+
+
+def _macd_hist(values):
+    e12 = _ema_series(values, 12)
+    e26 = _ema_series(values, 26)
+    if not e26 or len(e12) < len(e26):
+        return None
+    off = len(e12) - len(e26)
+    line = [e12[off + i] - e26[i] for i in range(len(e26))]
+    sig = _ema_series(line, 9)
+    if not sig:
+        return None
+    return line[-1] - sig[-1]
+
+
+def _adx_wilder(candles, period=14):
+    if len(candles) < period * 2 + 1:
+        return None
+    pdm, mdm, trs = [], [], []
+    for i in range(1, len(candles)):
+        c, p = candles[i], candles[i - 1]
+        up, dn = c["high"] - p["high"], p["low"] - c["low"]
+        pdm.append(up if up > dn and up > 0 else 0)
+        mdm.append(dn if dn > up and dn > 0 else 0)
+        trs.append(max(c["high"] - c["low"], abs(c["high"] - p["close"]), abs(c["low"] - p["close"])))
+    atr, pp, mm = sum(trs[:period]), sum(pdm[:period]), sum(mdm[:period])
+    dxs = []
+    for i in range(period, len(trs) + 1):
+        if i > period:
+            atr = atr - atr / period + trs[i - 1]
+            pp  = pp - pp / period + pdm[i - 1]
+            mm  = mm - mm / period + mdm[i - 1]
+        if atr == 0:
+            dxs.append(0.0)
+            continue
+        pdi, mdi = 100 * pp / atr, 100 * mm / atr
+        dxs.append(100 * abs(pdi - mdi) / (pdi + mdi) if pdi + mdi else 0.0)
+    if len(dxs) < period:
+        return None
+    a = sum(dxs[:period]) / period
+    for d in dxs[period:]:
+        a = (a * (period - 1) + d) / period
+    return a
+
+
+def _ewma_vol(closes, lam=0.94):
+    """Volatilitas per menit (log-return) dari candle 1 menit."""
+    rets = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes))
+            if closes[i - 1] > 0 and closes[i] > 0]
+    if len(rets) < 20:
+        return None
+    var = sum(r * r for r in rets[:20]) / 20
+    for r in rets[20:]:
+        var = lam * var + (1 - lam) * r * r
+    return math.sqrt(var)
+
+
+def _book_imbalance(depth) -> float:
+    try:
+        bv = sum(float(p) * float(q) for p, q in depth["bids"])
+        av = sum(float(p) * float(q) for p, q in depth["asks"])
+    except Exception:
+        return 0.0
+    t = bv + av
+    return (bv - av) / t * 100 if t else 0.0
+
+
+def _candles(raw, now_ms):
+    out = []
+    for x in raw or []:
+        try:
+            if int(x[6]) > now_ms:      # candle yang belum selesai dibuang
+                continue
+            out.append({"t": int(x[0]), "open": float(x[1]), "high": float(x[2]),
+                        "low": float(x[3]), "close": float(x[4]),
+                        "vol": float(x[5]), "taker": float(x[9])})
+        except (ValueError, IndexError, TypeError):
+            continue
+    return out
+
+
+def _trend_score(c1, c5, c15, depth):
+    """Skor tren -1..+1 dan ringkasan indikator."""
+    votes = []
+    for c in (c1, c5, c15):
+        cl = [x["close"] for x in c]
+        e9, e21 = _ema_last(cl, 9), _ema_last(cl, 21)
+        if e9 is not None and e21 is not None:
+            votes.append(_sgn(e9 - e21))
+    ema_mean = sum(votes) / len(votes) if votes else 0.0
+    mh = _macd_hist([x["close"] for x in c5])
+    macd_vote = _sgn(mh) if mh is not None else 0
+    adx5 = _adx_wilder(c5)
+    f = _clip(((adx5 or 0) - 15) / 20, 0, 1)
+    r14 = _rsi([x["close"] for x in c1], 14)
+    rsi_term = _clip(((r14 if r14 is not None else 50) - 50) / 25, -1, 1)
+    last = c1[-10:]
+    vol = sum(x["vol"] for x in last)
+    taker = (sum(x["taker"] for x in last) / vol) if vol > 0 else 0.5
+    taker_term = _clip((taker - 0.5) * 4, -1, 1)
+    imb = _book_imbalance(depth)
+    book_term = _clip(imb / 50, -1, 1)
+    score = _clip(f * (0.5 * ema_mean + 0.2 * macd_vote)
+                  + 0.15 * taker_term + 0.10 * book_term + 0.05 * rsi_term, -1, 1)
+    info = {"ema": ema_mean, "macd": macd_vote, "adx": adx5, "rsi": r14,
+            "taker": taker, "imb": imb}
+    return score, info
+
+
+def _prob_up(p_open, p_now, minutes_left, sigma_min, score) -> float:
+    t  = max(minutes_left, 0.25)
+    sd = max(sigma_min * math.sqrt(t), 1e-6)
+    z  = math.log(p_now / p_open) / sd + TREND_DRIFT_K * score * math.sqrt(t)
+    return _clip(0.5 * (1 + math.erf(z / math.sqrt(2))), 0.02, 0.98)
+
+
+# ── Chainlink (lewat aliran data publik Polymarket) ──────────
+
+_CL_TICKS: dict = {}
+_CL_STATE = {"connected": False, "last_msg": 0.0, "warned": 0.0}
+
+
+def _cl_ingest(symbol, ts, price):
+    if not symbol:
+        return
+    try:
+        symbol = str(symbol).lower()
+        price  = float(price)
+        ts     = float(ts)
+    except (TypeError, ValueError):
+        return
+    if price <= 0:
+        return
+    if ts < 1e12:
+        ts *= 1000
+    dq = _CL_TICKS.get(symbol)
+    if dq is None:
+        dq = _CL_TICKS[symbol] = deque(maxlen=12000)
+    dq.append((int(ts), price))
+
+
+def _cl_on_message(raw):
+    try:
+        msg = json.loads(raw)
+    except (TypeError, ValueError):
+        return
+    if not isinstance(msg, dict):
+        return
+    payload = msg.get("payload")
+    if not isinstance(payload, dict):
+        return
+    sym  = payload.get("symbol")
+    data = payload.get("data")
+    if isinstance(data, list):
+        for d in data:
+            if isinstance(d, dict):
+                _cl_ingest(sym, d.get("timestamp"), d.get("value", d.get("price")))
+        return
+    ts = payload.get("timestamp") or msg.get("timestamp") or _time.time() * 1000
+    _cl_ingest(sym, ts, payload.get("value", payload.get("price")))
+
+
+def _cl_open(symbol, start_ms, tol_ms=20000):
+    best, bd = None, None
+    for ts, p in list(_CL_TICKS.get(symbol, ())):
+        d = abs(ts - start_ms)
+        if d <= tol_ms and (bd is None or d < bd):
+            best, bd = p, d
+    return best
+
+
+def _cl_last(symbol, max_age_ms=30000):
+    dq = _CL_TICKS.get(symbol)
+    if not dq:
+        return None
+    ts, p = dq[-1]
+    return p if _time.time() * 1000 - ts <= max_age_ms else None
+
+
+async def chainlink_listener():
+    try:
+        import websockets
+    except ImportError:
+        logger.info("ℹ️ websockets belum terpasang — trend memakai harga Binance")
+        return
+    delay = 5
+    while True:
+        try:
+            async with websockets.connect(CHAINLINK_WS, ping_interval=20,
+                                          ping_timeout=20, open_timeout=15) as ws:
+                await ws.send(json.dumps({"action": "subscribe", "subscriptions": [
+                    {"topic": "crypto_prices_chainlink", "type": "*", "filters": ""}]}))
+                delay = 5
+                _CL_STATE["connected"] = True
+                while True:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=90)
+                    _CL_STATE["last_msg"] = _time.time()
+                    _cl_on_message(raw)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            _CL_STATE["connected"] = False
+            now = _time.time()
+            if now - _CL_STATE["warned"] > 1800:
+                _CL_STATE["warned"] = now
+                logger.error(f"❌ Chainlink socket putus: {str(e)[:80]}")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 120)
+
+
+# ── Binance (data publik, tanpa kunci) ───────────────────────
+
+_BIN_CACHE: dict = {}
+_BIN_BLOCK_UNTIL = 0.0
+
+
+def _bin_get(path, params, ttl=15):
+    global _BIN_BLOCK_UNTIL
+    now = _time.time()
+    key = (path, tuple(sorted(params.items())))
+    hit = _BIN_CACHE.get(key)
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    if now < _BIN_BLOCK_UNTIL:
+        return None
+    try:
+        r = httpx.get(BINANCE_BASE + path, params=params, timeout=10,
+                      headers={"User-Agent": "poly-bot/1.0"})
+        if r.status_code in (418, 429):
+            try:
+                wait = int(r.headers.get("retry-after", 60))
+            except (TypeError, ValueError):
+                wait = 60
+            _BIN_BLOCK_UNTIL = now + min(max(wait, 10), 600)
+            return None
+        r.raise_for_status()
+        data = r.json()
+    except Exception:
+        return None
+    _BIN_CACHE[key] = (now, data)
+    if len(_BIN_CACHE) > 300:
+        for k in [k for k, v in _BIN_CACHE.items() if now - v[0] > 300]:
+            _BIN_CACHE.pop(k, None)
+    return data
+
+
+def _gather_binance(symbol, start_ms):
+    k1    = _bin_get("/api/v3/klines", {"symbol": symbol, "interval": "1m", "limit": 150}, 15)
+    k5    = _bin_get("/api/v3/klines", {"symbol": symbol, "interval": "5m", "limit": 120}, 30)
+    k15   = _bin_get("/api/v3/klines", {"symbol": symbol, "interval": "15m", "limit": 100}, 60)
+    depth = _bin_get("/api/v3/depth", {"symbol": symbol, "limit": 20}, 10)
+    price = _bin_get("/api/v3/ticker/price", {"symbol": symbol}, 3)
+    kopen = _bin_get("/api/v3/klines", {"symbol": symbol, "interval": "1m",
+                                        "startTime": start_ms, "limit": 1}, 300)
+    if not (isinstance(k1, list) and isinstance(k5, list)
+            and isinstance(k15, list) and isinstance(price, dict)):
+        return None
+    return {"k1": k1, "k5": k5, "k15": k15, "depth": depth, "price": price, "kopen": kopen}
+
+
+# ── Log keputusan ke CSV (tidak ke layar) ────────────────────
+
+_TREND_COLS = ["utc", "asset", "market_id", "question", "source", "minutes_left",
+               "open", "now", "move_pct", "sigma_min", "score", "p_up", "side",
+               "listed", "edge", "groq", "conf", "decision"]
+
+
+def _trend_log(row: dict):
+    try:
+        new = not os.path.exists(TREND_LOG_FILE)
+        with open(TREND_LOG_FILE, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=_TREND_COLS, extrasaction="ignore")
+            if new:
+                w.writeheader()
+            w.writerow(row)
+    except Exception:
+        pass
+
+
+# ── Analisis satu market Up/Down kripto ──────────────────────
+
+async def analyze_trend(m: dict) -> dict:
+    skip = {"signal": "SKIP", "confidence": 0,
+            "recommended_outcome": "SKIP", "recommended_token": None}
+    try:
+        q     = m.get("question", "")
+        asset = _trend_asset(q)
+        dur   = _window_minutes(q)
+        end   = _parse_game_time(m.get("end_date"))
+        outs  = [str(x).strip().lower() for x in (m.get("outcomes") or [])]
+        if not asset or not dur or end is None:
+            return skip
+        if end.second != 0 or end.minute % 5 != 0:
+            return skip
+        if len(outs) != 2 or "up" not in outs or "down" not in outs:
+            return skip
+        sym, clsym = asset
+        start = end - timedelta(minutes=dur)
+        now   = datetime.now(timezone.utc)
+        if not (start <= now < end):        # belum mulai / sudah berakhir
+            return skip
+        minutes_left = (end - now).total_seconds() / 60
+        if minutes_left < 1.0:              # terlalu mepet
+            return skip
+        start_ms, now_ms = int(start.timestamp() * 1000), int(now.timestamp() * 1000)
+
+        b = await asyncio.to_thread(_gather_binance, sym, start_ms)
+        if not b:
+            return skip
+        c1, c5, c15 = _candles(b["k1"], now_ms), _candles(b["k5"], now_ms), _candles(b["k15"], now_ms)
+        if len(c1) < 60 or len(c5) < 40 or len(c15) < 25:
+            return skip
+        sigma = _ewma_vol([x["close"] for x in c1[-120:]])
+        if not sigma:
+            return skip
+
+        # Harga buka & sekarang harus dari sumber yang sama
+        p_open = p_now = None
+        source = "binance"
+        co, cn = _cl_open(clsym, start_ms), _cl_last(clsym)
+        if co and cn:
+            p_open, p_now, source = co, cn, "chainlink"
+        else:
+            ko = b.get("kopen")
+            try:
+                if isinstance(ko, list) and ko and int(ko[0][0]) == start_ms:
+                    p_open = float(ko[0][1])
+                    p_now  = float(b["price"]["price"])
+            except (ValueError, IndexError, TypeError, KeyError):
+                p_open = p_now = None
+        if not p_open or not p_now or p_open <= 0 or p_now <= 0:
+            return skip
+
+        score, info = _trend_score(c1, c5, c15, b.get("depth"))
+        p_up   = _prob_up(p_open, p_now, minutes_left, sigma, score)
+        up_idx = outs.index("up")
+        if p_up >= 0.5:
+            side_idx, p_side = up_idx, p_up
+        else:
+            side_idx, p_side = 1 - up_idx, 1 - p_up
+        token  = m["token_yes"] if side_idx == 0 else m["token_no"]
+        label  = "YES" if side_idx == 0 else "NO"
+        listed = m["yes_price"] if side_idx == 0 else m["no_price"]
+        side_name = "Up" if side_idx == up_idx else "Down"
+        edge = p_side - listed
+        min_edge = TREND_MIN_EDGE + (0.04 if source == "binance" else 0.0)
+        move_pct = (p_now / p_open - 1) * 100
+
+        row = {"utc": now.strftime("%Y-%m-%d %H:%M:%S"), "asset": sym,
+               "market_id": m.get("id"), "question": q[:80], "source": source,
+               "minutes_left": round(minutes_left, 1), "open": p_open, "now": p_now,
+               "move_pct": round(move_pct, 4), "sigma_min": round(sigma, 6),
+               "score": round(score, 3), "p_up": round(p_up, 3), "side": side_name,
+               "listed": listed, "edge": round(edge, 3)}
+
+        base = dict(skip, p_side=p_side, min_edge=min_edge)
+        if edge < min_edge - 0.02:          # jauh di bawah ambang: tidak perlu Groq
+            _trend_log(dict(row, decision="skip_edge"))
+            return base
+
+        rsi_txt  = f"{info['rsi']:.0f}" if info["rsi"] is not None else "-"
+        adx_txt  = f"{info['adx']:.0f}" if info["adx"] is not None else "-"
+        prompt = f"""Kamu validator keputusan trading. Bot sudah menghitung peluang dari data harga langsung.
+
+MARKET: {q}
+Aset: {sym} | Sumber harga: {source}
+Harga buka window: {p_open:,.4f} | Harga sekarang: {p_now:,.4f} ({move_pct:+.3f}%)
+Sisa waktu: {minutes_left:.1f} menit dari {dur} menit | Volatilitas 1m: {sigma*100:.4f}%
+Peluang NAIK (model): {p_up:.0%}
+Usulan: beli {side_name} @ {listed:.2f} (selisih peluang {edge:+.0%})
+Indikator: tren EMA (1m/5m/15m) {info['ema']:+.2f} | MACD 5m {info['macd']:+d} | ADX 5m {adx_txt} | RSI14 1m {rsi_txt} | taker beli {info['taker']:.0%} | order book {info['imb']:+.0f}%
+
+Setujui hanya jika data konsisten mendukung usulan. Tolak jika sinyal saling bertentangan, jarak ke harga buka terlalu tipis, atau waktu terlalu mepet.
+Balas HANYA satu baris JSON: {{"approve":true,"confidence":70,"reason":"maks 8 kata"}}"""
+
+        await asyncio.sleep(MARKET_DELAY_DETIK)
+        async with httpx.AsyncClient(timeout=30) as c:
+            for attempt in range(3):
+                r = await c.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {_groq_key(m.get('kategori'))}",
+                             "Content-Type": "application/json"},
+                    json={"model": GROQ_MODEL, "temperature": 0.1, "max_tokens": 200,
+                          "messages": [{"role": "user", "content": prompt}]})
+                if r.status_code == 429 and attempt < 2:
+                    try:
+                        wait = float(r.headers.get("retry-after", 10))
+                    except (TypeError, ValueError):
+                        wait = 10
+                    await asyncio.sleep(min(max(wait, 1), 30))
+                    continue
+                break
+            r.raise_for_status()
+            raw = r.json()["choices"][0]["message"]["content"].strip()
+        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+        jm  = re.search(r"\{.*?\}", raw, re.DOTALL)
+        if not jm:
+            _trend_log(dict(row, decision="groq_no_json"))
+            return base
+        res     = json.loads(jm.group())
+        approve = str(res.get("approve")).lower() in ("true", "1", "yes")
+        conf    = int(res.get("confidence", 0) or 0)
+        reason  = str(res.get("reason", ""))[:60]
+        ok      = approve and conf >= MIN_CONFIDENCE
+        _trend_log(dict(row, groq="approve" if approve else "reject", conf=conf,
+                        decision="buy" if ok else "skip_groq"))
+        if not ok:
+            return base
+        return {"signal": "BUY_YES" if label == "YES" else "BUY_NO",
+                "confidence": conf, "recommended_outcome": label,
+                "recommended_token": token, "p_side": p_side, "min_edge": min_edge,
+                "reasoning": (f"{sym[:3]} {source}: {move_pct:+.3f}% dari buka, sisa {minutes_left:.0f}m, "
+                              f"P={p_side:.0%}, edge {edge:+.0%}. {reason}")}
+    except Exception as e:
+        if "429" in str(e):
+            logger.error("❌ Groq 429 (batas permintaan)")
+        return {"signal": "SKIP", "confidence": 0, "recommended_outcome": "SKIP",
+                "recommended_token": None, "error": True, "limited": "429" in str(e)}
+
+
 async def run_batch(cat: str, sel: str) -> int:
     """Satu batch: analisis market kategori `cat` satu per satu. Return jumlah market dianalisis."""
     demo  = is_demo()
     label = f"{CAT_NAMES[cat]} ≤ {BATCH_HOURS} jam"
     raw   = await _fetch_markets_in_window(BATCH_HOURS, category=cat)
     batch = [p for p in (_parse_market(m) for m in raw)
-             if p and not _recently_analyzed(p["id"])][:BATCH_MARKETS]
+             if p and not _recently_analyzed(p["id"])
+             and _trend_kind(p) != "drop"][:BATCH_MARKETS]
     if not batch:
         logger.info(f"💤 Tidak ada market — {label}")
         return 0
@@ -2002,6 +2532,9 @@ async def run_batch(cat: str, sel: str) -> int:
         if cat in ("sport", "esport") and team_already_held(m["question"]):
             _mark_analyzed(m["id"])
             continue
+        kind = _trend_kind(m)
+        if kind == "drop":       # Up/Down selain kripto: tidak bisa dianalisis, dibuang
+            continue
         if not can_open_new_position():
             break
         if not await _housekeeping():
@@ -2010,8 +2543,11 @@ async def run_batch(cat: str, sel: str) -> int:
         if not st.get("active") or st.get("category") != sel:
             return analyzed
 
-        await asyncio.sleep(MARKET_DELAY_DETIK)
-        analysis = await analyze_market(m)
+        if kind == "trend":
+            analysis = await analyze_trend(m)
+        else:
+            await asyncio.sleep(MARKET_DELAY_DETIK)
+            analysis = await analyze_market(m)
         analyzed += 1
         if analysis.get("limited"):
             limited_streak += 1
@@ -2020,7 +2556,7 @@ async def run_batch(cat: str, sel: str) -> int:
                 return analyzed
             continue
         limited_streak = 0
-        if not analysis.get("error"):
+        if kind != "trend" and not analysis.get("error"):
             _mark_analyzed(m["id"])
         sig  = analysis.get("signal", "SKIP")
         conf = int(analysis.get("confidence", 0) or 0)
@@ -2037,6 +2573,10 @@ async def run_batch(cat: str, sel: str) -> int:
         if not (MIN_ODDS <= ask <= MAX_ODDS):
             logger.info(f"⏭️ Skip — harga aktual {ask:.2f} di luar range {MIN_ODDS}-{MAX_ODDS}")
             continue
+
+        if analysis.get("p_side") is not None and \
+                analysis["p_side"] - ask < analysis.get("min_edge", TREND_MIN_EDGE):
+            continue   # harga ask aktual sudah menghabiskan selisih peluang
 
         amount = get_bet_amount(conf)
         book = get_book_prices(token, amount)
@@ -2096,6 +2636,8 @@ async def main():
     logger.info("🔄 State direset — pilih mode dulu")
 
     asyncio.create_task(telegram_poll_loop())
+    if TREND_BINANCE:
+        asyncio.create_task(chainlink_listener())
 
     await tg_send_photo(
         "🤖 <b>BOT POLYMARKET</b>\n\nPilih mode dana:",
