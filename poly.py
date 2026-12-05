@@ -174,6 +174,8 @@ TREND_DRIFT_K      = 0.05  # bobot indikator tren pada peluang (kecil)
 BINANCE_BASE       = "https://data-api.binance.vision"
 CHAINLINK_WS       = "wss://ws-live-data.polymarket.com"
 TREND_LOG_FILE     = "trend_log.csv"   # log keputusan trend (tidak ke layar)
+# Bobot tren besar (1h/4h) menurut durasi window (menit); window pendek tidak memakainya
+TREND_HTF_WEIGHT   = {5: 0.0, 15: 0.10, 30: 0.20, 60: 0.35, 240: 0.50}
 
 # Pemetaan kunci per kelompok (kuncinya diisi di blok config paling atas)
 GROQ_KEYS_BY_GROUP = {
@@ -515,8 +517,9 @@ def kb_main():
          {"text": "⏸️ STOP",       "callback_data": "stop"}],
         [{"text": "📊 STATUS",     "callback_data": "status"},
          {"text": "📈 PNL",        "callback_data": "pnl"}],
-        [{"text": "📜 RIWAYAT",    "callback_data": "history"},
-         {"text": "📥 EXPORT CSV", "callback_data": "export"}],
+        [{"text": "📜 RIWAYAT",    "callback_data": "history"}],
+        [{"text": "📥 CSV POSISI", "callback_data": "export"},
+         {"text": "📥 CSV TREND",  "callback_data": "export_trend"}],
         [{"text": "🔄 RESET",      "callback_data": "reset"},
          {"text": "🔀 GANTI MODE", "callback_data": "change_mode"}],
     ]
@@ -673,6 +676,11 @@ async def handle_callback(data: str, cb_id: str, message_id: int):
     if data == "export":
         await tg_answer_callback(cb_id, "📥 Membuat CSV...")
         await export_csv()
+        return
+
+    if data == "export_trend":
+        await tg_answer_callback(cb_id, "📥 Membuat CSV trend...")
+        await export_trend_csv()
         return
 
     if data == "reset":
@@ -858,6 +866,47 @@ async def export_csv():
     content   = buf.getvalue().encode("utf-8-sig")
     caption   = f"📥 <b>Export Riwayat</b>\n{len(history)} trade | PnL total: ${total_pnl:+.2f}"
     await tg_send_document(filename, content, caption)
+
+
+async def export_trend_csv():
+    """CSV trend kripto: (1) log keputusan Binance/Chainlink, (2) hasil posisi Up/Down kripto."""
+    stamp = datetime.now(WIB).strftime("%Y%m%d_%H%M")
+    kirim = False
+    try:
+        if os.path.exists(TREND_LOG_FILE):
+            with open(TREND_LOG_FILE, "rb") as f:
+                raw = f.read()
+            recs  = list(csv.DictReader(io.StringIO(raw.decode("utf-8", errors="replace"))))
+            if recs:
+                n_buy = sum(1 for r in recs if r.get("decision") == "buy")
+                n_ya  = sum(1 for r in recs if r.get("decision") == "order" and r.get("bought") == "ya")
+                await tg_send_document(
+                    f"trend_log_{stamp}.csv", raw,
+                    f"📥 <b>Log Trend</b>\n{len(recs)} baris | disetujui Groq: {n_buy} | terbeli: {n_ya}")
+                kirim = True
+    except Exception as e:
+        logger.error(f"❌ export trend error: {e}")
+    hist = [h for h in load_history()
+            if "up or down" in h.get("question", "").lower() and _trend_asset(h.get("question", ""))]
+    if hist:
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["Tanggal", "Pertanyaan", "Outcome", "Entry Price", "Exit Price",
+                    "Modal ($)", "PnL ($)", "PnL (%)", "Hasil", "Waktu Buka (UTC)", "Waktu Tutup (UTC)"])
+        for h in hist:
+            w.writerow([h.get("tanggal", ""), h.get("question", ""), h.get("outcome", ""),
+                        h.get("entry_price", ""), h.get("exit_price", ""), h.get("cost_usd", ""),
+                        h.get("pnl_usd", ""), h.get("pnl_pct", ""), h.get("hasil", ""),
+                        h.get("waktu_buka", ""), h.get("waktu_tutup", "")])
+        menang = sum(1 for h in hist if h.get("hasil") == "MENANG")
+        kalah  = sum(1 for h in hist if h.get("hasil") == "KALAH")
+        pnl    = sum(h.get("pnl_usd", 0) for h in hist)
+        await tg_send_document(
+            f"trend_hasil_{stamp}.csv", buf.getvalue().encode("utf-8-sig"),
+            f"📥 <b>Hasil Trend Kripto</b>\n{len(hist)} trade | menang {menang} | kalah {kalah} | PnL: ${pnl:+.2f}")
+        kirim = True
+    if not kirim:
+        await tg_send("📥 Belum ada data trend untuk di-export.")
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -2343,21 +2392,34 @@ def _gather_binance(symbol, start_ms):
     price = _bin_get("/api/v3/ticker/price", {"symbol": symbol}, 3)
     kopen = _bin_get("/api/v3/klines", {"symbol": symbol, "interval": "1m",
                                         "startTime": start_ms, "limit": 1}, 300)
+    k60   = _bin_get("/api/v3/klines", {"symbol": symbol, "interval": "1h", "limit": 100}, 300)
+    k240  = _bin_get("/api/v3/klines", {"symbol": symbol, "interval": "4h", "limit": 100}, 900)
     if not (isinstance(k1, list) and isinstance(k5, list)
             and isinstance(k15, list) and isinstance(price, dict)):
         return None
-    return {"k1": k1, "k5": k5, "k15": k15, "depth": depth, "price": price, "kopen": kopen}
+    return {"k1": k1, "k5": k5, "k15": k15, "k60": k60, "k240": k240,
+            "depth": depth, "price": price, "kopen": kopen}
 
 
 # ── Log keputusan ke CSV (tidak ke layar) ────────────────────
 
 _TREND_COLS = ["utc", "asset", "market_id", "question", "source", "minutes_left",
                "open", "now", "move_pct", "sigma_min", "score", "p_up", "side",
-               "listed", "edge", "groq", "conf", "decision"]
+               "listed", "edge", "groq", "conf", "decision", "ask", "bought", "htf"]
+_TREND_HDR_OK = False
 
 
 def _trend_log(row: dict):
+    global _TREND_HDR_OK
     try:
+        if not _TREND_HDR_OK:
+            _TREND_HDR_OK = True
+            if os.path.exists(TREND_LOG_FILE):
+                with open(TREND_LOG_FILE, encoding="utf-8") as f:
+                    first = f.readline().strip()
+                if first != ",".join(_TREND_COLS):   # format lama: simpan terpisah
+                    os.replace(TREND_LOG_FILE,
+                               f"trend_log_lama_{int(_time.time())}.csv")
         new = not os.path.exists(TREND_LOG_FILE)
         with open(TREND_LOG_FILE, "a", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=_TREND_COLS, extrasaction="ignore")
@@ -2366,6 +2428,66 @@ def _trend_log(row: dict):
             w.writerow(row)
     except Exception:
         pass
+
+
+def _htf_score(c60, c240):
+    """Skor tren besar -1..+1 dari 1h dan 4h, plus label teks."""
+    parts = {}
+    for name, c in (("1h", c60), ("4h", c240)):
+        cl = [x["close"] for x in c]
+        e9, e21, e50 = _ema_last(cl, 9), _ema_last(cl, 21), _ema_last(cl, 50)
+        if e9 is None or e21 is None or e50 is None:
+            continue
+        parts[name] = (_sgn(e9 - e21) + _sgn(e21 - e50)) / 2
+    if not parts:
+        return None, "tidak tersedia"
+    ema_part = sum(parts.values()) / len(parts)
+    cl60 = [x["close"] for x in c60]
+    mh = _macd_hist(cl60) if len(cl60) >= 40 else None
+    macd_vote = _sgn(mh) if mh is not None else 0
+    adx1 = _adx_wilder(c60) if len(c60) >= 29 else None
+    f = _clip(((adx1 if adx1 is not None else 15) - 15) / 20, 0, 1)
+    score = _clip(0.7 * ema_part + 0.3 * macd_vote, -1, 1) * (0.5 + 0.5 * f)
+    lab = lambda v: "naik" if v > 0.25 else "turun" if v < -0.25 else "netral"
+    return score, ", ".join(f"{k} {lab(v)}" for k, v in parts.items())
+
+
+def _trend_asset_busy(sym: str) -> bool:
+    """True kalau masih ada posisi Up/Down aset ini yang window-nya belum berakhir."""
+    now = datetime.now(timezone.utc)
+    for pos in load_positions().values():
+        q = pos.get("question", "")
+        if "up or down" not in q.lower():
+            continue
+        a = _trend_asset(q)
+        if not a or a[0] != sym:
+            continue
+        end = _parse_game_time(pos.get("end_date"))
+        if end is not None and end > now:
+            return True
+    return False
+
+
+def _trend_minutes_left(m: dict):
+    """Sisa menit kalau window sedang berjalan; None kalau belum mulai / selesai / judul tidak terbaca."""
+    dur = _window_minutes(m.get("question", ""))
+    end = _parse_game_time(m.get("end_date"))
+    if not dur or end is None:
+        return None
+    now   = datetime.now(timezone.utc)
+    start = end - timedelta(minutes=dur)
+    if not (start <= now < end):
+        return None
+    left = (end - now).total_seconds() / 60
+    return left if left >= 1.0 else None
+
+
+def _trend_order_log(m: dict, ask, status: str):
+    asset = _trend_asset(m.get("question", ""))
+    _trend_log({"utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                "asset": asset[0] if asset else "", "market_id": m.get("id"),
+                "question": m.get("question", "")[:80], "decision": "order",
+                "ask": ask, "bought": status})
 
 
 # ── Analisis satu market Up/Down kripto ──────────────────────
@@ -2404,6 +2526,10 @@ async def analyze_trend(m: dict) -> dict:
         sigma = _ewma_vol([x["close"] for x in c1[-120:]])
         if not sigma:
             return skip
+        if dur >= 60:    # window panjang: pakai volatilitas yang lebih besar (lebih hati-hati)
+            s5 = _ewma_vol([x["close"] for x in c5[-100:]])
+            if s5:
+                sigma = max(sigma, s5 / math.sqrt(5))
 
         # Harga buka & sekarang harus dari sumber yang sama
         p_open = p_now = None
@@ -2423,6 +2549,15 @@ async def analyze_trend(m: dict) -> dict:
             return skip
 
         score, info = _trend_score(c1, c5, c15, b.get("depth"))
+        w_htf = TREND_HTF_WEIGHT.get(dur, 0.0)
+        htf, htf_txt = None, "tidak tersedia"
+        if w_htf > 0:
+            c60  = _candles(b.get("k60"), now_ms)
+            c240 = _candles(b.get("k240"), now_ms)
+            if len(c60) >= 55:
+                htf, htf_txt = _htf_score(c60, c240 if len(c240) >= 55 else [])
+        if htf is not None:
+            score = _clip((1 - w_htf) * score + w_htf * htf, -1, 1)
         p_up   = _prob_up(p_open, p_now, minutes_left, sigma, score)
         up_idx = outs.index("up")
         if p_up >= 0.5:
@@ -2433,9 +2568,12 @@ async def analyze_trend(m: dict) -> dict:
         label  = "YES" if side_idx == 0 else "NO"
         listed = m["yes_price"] if side_idx == 0 else m["no_price"]
         side_name = "Up" if side_idx == up_idx else "Down"
-        edge = p_side - listed
         min_edge = TREND_MIN_EDGE + (0.04 if source == "binance" else 0.0)
         move_pct = (p_now / p_open - 1) * 100
+        # Harga ask asli dari order book (harga di data market bisa sudah usang)
+        bk = await asyncio.to_thread(get_book_prices, token)
+        ask_real = bk["ask"] if bk else None
+        edge = p_side - (ask_real if ask_real is not None else listed)
 
         row = {"utc": now.strftime("%Y-%m-%d %H:%M:%S"), "asset": sym,
                "market_id": m.get("id"), "question": q[:80], "source": source,
@@ -2445,10 +2583,26 @@ async def analyze_trend(m: dict) -> dict:
                "listed": listed, "edge": round(edge, 3)}
 
         base = dict(skip, p_side=p_side, min_edge=min_edge)
+        row["ask"] = round(ask_real, 3) if ask_real is not None else ""
+        row["htf"] = round(htf, 3) if htf is not None else ""
+        if ask_real is None:
+            _trend_log(dict(row, decision="skip_nobook"))
+            return base
+        if not (MIN_ODDS <= ask_real <= MAX_ODDS):
+            _trend_log(dict(row, decision="skip_odds"))
+            return base
         if edge < min_edge - 0.02:          # jauh di bawah ambang: tidak perlu Groq
             _trend_log(dict(row, decision="skip_edge"))
             return base
 
+        if htf is None:
+            htf_rel = ""
+        elif abs(htf) < 0.15:
+            htf_rel = " (netral terhadap usulan)"
+        elif _sgn(htf) == (1 if side_name == "Up" else -1):
+            htf_rel = " (searah dengan usulan)"
+        else:
+            htf_rel = " (bertentangan dengan usulan)"
         rsi_txt  = f"{info['rsi']:.0f}" if info["rsi"] is not None else "-"
         adx_txt  = f"{info['adx']:.0f}" if info["adx"] is not None else "-"
         prompt = f"""Kamu validator keputusan trading. Bot sudah menghitung peluang dari data harga langsung.
@@ -2458,10 +2612,11 @@ Aset: {sym} | Sumber harga: {source}
 Harga buka window: {p_open:,.4f} | Harga sekarang: {p_now:,.4f} ({move_pct:+.3f}%)
 Sisa waktu: {minutes_left:.1f} menit dari {dur} menit | Volatilitas 1m: {sigma*100:.4f}%
 Peluang NAIK (model): {p_up:.0%}
-Usulan: beli {side_name} @ {listed:.2f} (selisih peluang {edge:+.0%})
+Usulan: beli {side_name} @ {ask_real:.2f} (selisih peluang {edge:+.0%})
 Indikator: tren EMA (1m/5m/15m) {info['ema']:+.2f} | MACD 5m {info['macd']:+d} | ADX 5m {adx_txt} | RSI14 1m {rsi_txt} | taker beli {info['taker']:.0%} | order book {info['imb']:+.0f}%
+Tren besar: {htf_txt}{htf_rel}
 
-Setujui hanya jika data konsisten mendukung usulan. Tolak jika sinyal saling bertentangan, jarak ke harga buka terlalu tipis, atau waktu terlalu mepet.
+Setujui hanya jika data konsisten mendukung usulan. Tolak jika sinyal saling bertentangan, tren besar bertentangan dengan usulan, jarak ke harga buka terlalu tipis, atau waktu terlalu mepet.
 Balas HANYA satu baris JSON: {{"approve":true,"confidence":70,"reason":"maks 8 kata"}}"""
 
         await asyncio.sleep(MARKET_DELAY_DETIK)
@@ -2514,9 +2669,22 @@ async def run_batch(cat: str, sel: str) -> int:
     demo  = is_demo()
     label = f"{CAT_NAMES[cat]} ≤ {BATCH_HOURS} jam"
     raw   = await _fetch_markets_in_window(BATCH_HOURS, category=cat)
-    batch = [p for p in (_parse_market(m) for m in raw)
-             if p and not _recently_analyzed(p["id"])
-             and _trend_kind(p) != "drop"][:BATCH_MARKETS]
+    live, rest = [], []
+    for p in (_parse_market(m) for m in raw):
+        if not p or _recently_analyzed(p["id"]):
+            continue
+        kd = _trend_kind(p)
+        if kd == "drop":
+            continue
+        if kd == "trend":
+            left = _trend_minutes_left(p)
+            if left is None:      # belum mulai / sudah lewat / judul tak terbaca
+                continue
+            live.append((left, p))
+        else:
+            rest.append(p)
+    live.sort(key=lambda t: t[0])
+    batch = ([p for _, p in live] + rest)[:BATCH_MARKETS]
     if not batch:
         logger.info(f"💤 Tidak ada market — {label}")
         return 0
@@ -2535,6 +2703,12 @@ async def run_batch(cat: str, sel: str) -> int:
         kind = _trend_kind(m)
         if kind == "drop":       # Up/Down selain kripto: tidak bisa dianalisis, dibuang
             continue
+        rec = (lambda a, st, _m=m: _trend_order_log(_m, a, st)) if kind == "trend" \
+            else (lambda a, st: None)
+        if kind == "trend":
+            _a = _trend_asset(m["question"])
+            if _a and _trend_asset_busy(_a[0]):   # satu posisi trend per aset sekaligus
+                continue
         if not can_open_new_position():
             break
         if not await _housekeeping():
@@ -2569,33 +2743,40 @@ async def run_batch(cat: str, sel: str) -> int:
         ask = get_best_ask(token)
         if ask is None:
             logger.info("⏭️ Skip — gagal ambil harga ask")
+            rec("", "tidak: ask kosong")
             continue
         if not (MIN_ODDS <= ask <= MAX_ODDS):
             logger.info(f"⏭️ Skip — harga aktual {ask:.2f} di luar range {MIN_ODDS}-{MAX_ODDS}")
+            rec(ask, "tidak: odds")
             continue
 
         if analysis.get("p_side") is not None and \
                 analysis["p_side"] - ask < analysis.get("min_edge", TREND_MIN_EDGE):
-            continue   # harga ask aktual sudah menghabiskan selisih peluang
+            rec(ask, "tidak: edge habis")   # harga ask aktual sudah menghabiskan selisih peluang
+            continue
 
         amount = get_bet_amount(conf)
         book = get_book_prices(token, amount)
         if not book or book["worst"] is None:
             logger.info("⏭️ Skip — likuiditas order book kurang")
+            rec(ask, "tidak: likuiditas")
             continue
         if book["worst"] > MAX_ODDS:
             logger.info(f"⏭️ Skip — estimasi isi {book['worst']:.2f} di atas {MAX_ODDS}")
+            rec(ask, "tidak: isi mahal")
             continue
 
         if demo:
             bal = load_virtual_balance()
             if bal < amount:
                 await tg_send(f"⚠️ Saldo DEMO habis (${bal:.2f}). Reset via tombol.")
+                rec(ask, "tidak: saldo")
                 return analyzed
         else:
             bal = get_usdc_balance()
             if bal < amount:
                 await tg_send(f"⚠️ pUSD tidak cukup: ${bal:.2f} (butuh ${amount:.2f})")
+                rec(ask, "tidak: saldo")
                 return analyzed
 
         res = buy_outcome(token, amount)
@@ -2604,6 +2785,7 @@ async def run_batch(cat: str, sel: str) -> int:
             if demo:
                 save_virtual_balance(load_virtual_balance() - amount)
             record_buy(m, analysis["recommended_outcome"], token, amount, fill)
+            rec(ask, "ya")
             tx_link = _polygonscan_link(res.get("tx_hash", "")) if not demo else ""
             await tg_send_photo(
                 f"🛒 <b>BELI {'DEMO' if demo else 'REAL'}</b> [{label}]\n"
@@ -2614,6 +2796,7 @@ async def run_batch(cat: str, sel: str) -> int:
             )
         else:
             logger.error("❌ Gagal beli")
+            rec(ask, "tidak: gagal")
         await asyncio.sleep(2)
     return analyzed
 
