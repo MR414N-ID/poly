@@ -32,7 +32,7 @@ GROQ_API_KEY              = os.getenv("GROQ_API_KEY", "")   # cadangan kalau kun
 GROQ_KEY_SPORT            = os.getenv("GROQ_KEY_SPORT", "")             # Sport
 GROQ_KEY_ESPORT           = os.getenv("GROQ_KEY_ESPORT", "")            # Esport
 GROQ_KEY_EKONOMI_FINANCE  = os.getenv("GROQ_KEY_EKONOMI_FINANCE", "")   # Ekonomi + Finance
-GROQ_KEY_BITCOIN_CUACA    = os.getenv("GROQ_KEY_BITCOIN_CUACA", "")     # Bitcoin + Cuaca
+GROQ_KEY_CRYPTO_CUACA     = os.getenv("GROQ_KEY_CRYPTO_CUACA", "") or os.getenv("GROQ_KEY_BITCOIN_CUACA", "")  # Crypto + Cuaca
 GROQ_MODEL                = "qwen/qwen3.8-27b"
 POLYMARKET_WALLET_KEY     = os.getenv("POLYMARKET_WALLET_KEY", "")
 POLYMARKET_FUNDER_ADDRESS = os.getenv("POLYMARKET_FUNDER_ADDRESS", "")
@@ -136,7 +136,7 @@ CATEGORY_WORDS = {
         "brent", "treasury", "ipo", "earnings", "market cap",
         "nvda", "tsla", "aapl", "msft", "googl", "amzn",
     ],
-    "bitcoin": [
+    "crypto": [
         "bitcoin", "btc", "ethereum", "eth", "ether", "solana", "sol",
         "xrp", "dogecoin", "doge", "crypto", "cryptocurrency",
     ],
@@ -152,13 +152,13 @@ CAT_NAMES = {
     "cuaca":        "🌦️ Cuaca",
     "ekonomi":      "🏛️ Ekonomi",
     "finance":      "📈 Finance",
-    "bitcoin":      "₿ Bitcoin",
+    "crypto":       "🪙 Crypto",
     "esport_sport": "🎮🏆 Esport + Sport (bergantian)",
     "all":          "🌐 Semua Kategori (bergantian)",
 }
 CAT_ROTATION = {
     "esport_sport": ["esport", "sport"],
-    "all":          ["sport", "esport", "ekonomi", "bitcoin", "finance", "cuaca"],
+    "all":          ["sport", "esport", "ekonomi", "crypto", "finance", "cuaca"],
 }
 
 # ── poly3: scan tanpa siklus ───────────────────────────────────
@@ -174,6 +174,9 @@ TREND_DRIFT_K      = 0.05  # bobot indikator tren pada peluang (kecil)
 BINANCE_BASE       = "https://data-api.binance.vision"
 CHAINLINK_WS       = "wss://ws-live-data.polymarket.com"
 TREND_LOG_FILE     = "trend_log.csv"   # log keputusan trend (tidak ke layar)
+CRYPTO_MAX_JAM     = 2     # kategori Crypto: hanya market yang berakhir <= 2 jam
+MAX_BET_CRYPTO     = 2.0   # taruhan maksimal per posisi di kategori Crypto (walau confidence tinggi)
+MAX_BET_LAIN       = 3.0   # taruhan maksimal per posisi di kategori lain
 # Bobot tren besar (1h/4h) menurut durasi window (menit); window pendek tidak memakainya
 TREND_HTF_WEIGHT   = {5: 0.0, 15: 0.10, 30: 0.20, 60: 0.35, 240: 0.50}
 
@@ -182,12 +185,12 @@ GROQ_KEYS_BY_GROUP = {
     "sport":    GROQ_KEY_SPORT,
     "esport":   GROQ_KEY_ESPORT,
     "ekofin":   GROQ_KEY_EKONOMI_FINANCE,
-    "bitcuaca": GROQ_KEY_BITCOIN_CUACA,
+    "bitcuaca": GROQ_KEY_CRYPTO_CUACA,
 }
 CAT_KEY_GROUP = {
     "sport": "sport", "esport": "esport",
     "ekonomi": "ekofin", "finance": "ekofin",
-    "bitcoin": "bitcuaca", "cuaca": "bitcuaca",
+    "crypto": "bitcuaca", "cuaca": "bitcuaca",
 }
 
 
@@ -199,7 +202,7 @@ def _groq_key(cat) -> str:
 CATEGORY_TAG_IDS = {
     "ekonomi": ["100328"],            # economy
     "finance": ["120", "102849"],     # finance, sp-500
-    "bitcoin": ["21"],                # crypto
+    "crypto":  ["21"],                # crypto
 }
 
 # ── Max spread ─────────────────────────────────────────────────
@@ -532,7 +535,7 @@ def kb_category():
         [{"text": "🌦️ Cuaca",   "callback_data": "cat_cuaca"},
          {"text": "🏛️ Ekonomi", "callback_data": "cat_ekonomi"}],
         [{"text": "📈 Finance", "callback_data": "cat_finance"},
-         {"text": "₿ Bitcoin",  "callback_data": "cat_bitcoin"}],
+         {"text": "🪙 Crypto",   "callback_data": "cat_crypto"}],
         [{"text": "🎮🏆 Esport + Sport (bergantian)", "callback_data": "cat_esport_sport"}],
         [{"text": "🌐 Semua Kategori (bergantian)",  "callback_data": "cat_all"}],
         [{"text": "⬅️ KEMBALI", "callback_data": "back"}],
@@ -2059,7 +2062,7 @@ _TREND_ASSETS = [
 ]
 _TIME_RANGE   = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*-\s*(\d{1,2})(?::(\d{2}))?\s*([ap]m)", re.I)
 _TIME_SINGLE  = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*et\b", re.I)
-_TREND_WINDOWS = {5, 15, 30, 60, 240}
+_TREND_WINDOWS = {5, 15, 30, 60}   # window > 2 jam tidak dipakai
 
 
 def _trend_asset(question: str):
@@ -2384,6 +2387,29 @@ def _bin_get(path, params, ttl=15):
     return data
 
 
+_BIN_OFF = {"t": 0.0, "ms": 0}
+
+
+def _bin_offset() -> int:
+    """Selisih jam Binance - jam perangkat (ms), diperbarui tiap 5 menit."""
+    now = _time.time()
+    if now - _BIN_OFF["t"] < 300 or now < _BIN_BLOCK_UNTIL:
+        return _BIN_OFF["ms"]
+    try:
+        a = _time.time() * 1000
+        r = httpx.get(BINANCE_BASE + "/api/v3/time", timeout=10,
+                      headers={"User-Agent": "poly-bot/1.0"})
+        b_ = _time.time() * 1000
+        r.raise_for_status()
+        off = int(float(r.json()["serverTime"]) - (a + b_) / 2)
+        if abs(off) <= 600000:
+            _BIN_OFF["ms"] = off
+        _BIN_OFF["t"] = now
+    except Exception:
+        _BIN_OFF["t"] = now - 240        # coba lagi sebentar lagi
+    return _BIN_OFF["ms"]
+
+
 def _gather_binance(symbol, start_ms):
     k1    = _bin_get("/api/v3/klines", {"symbol": symbol, "interval": "1m", "limit": 150}, 15)
     k5    = _bin_get("/api/v3/klines", {"symbol": symbol, "interval": "5m", "limit": 120}, 30)
@@ -2405,7 +2431,7 @@ def _gather_binance(symbol, start_ms):
 
 _TREND_COLS = ["utc", "asset", "market_id", "question", "source", "minutes_left",
                "open", "now", "move_pct", "sigma_min", "score", "p_up", "side",
-               "listed", "edge", "groq", "conf", "decision", "ask", "bought", "htf"]
+               "listed", "edge", "groq", "conf", "decision", "ask", "bought", "htf", "data"]
 _TREND_HDR_OK = False
 
 
@@ -2509,7 +2535,8 @@ async def analyze_trend(m: dict) -> dict:
             return skip
         sym, clsym = asset
         start = end - timedelta(minutes=dur)
-        now   = datetime.now(timezone.utc)
+        off_ms = await asyncio.to_thread(_bin_offset)
+        now   = datetime.now(timezone.utc) + timedelta(milliseconds=off_ms)
         if not (start <= now < end):        # belum mulai / sudah berakhir
             return skip
         minutes_left = (end - now).total_seconds() / 60
@@ -2522,6 +2549,27 @@ async def analyze_trend(m: dict) -> dict:
             return skip
         c1, c5, c15 = _candles(b["k1"], now_ms), _candles(b["k5"], now_ms), _candles(b["k15"], now_ms)
         if len(c1) < 60 or len(c5) < 40 or len(c15) < 25:
+            return skip
+        # Pemeriksaan data Binance (terpotong / usang / tidak konsisten)
+        age1 = (now_ms - (c1[-1]["t"] + 60000)) / 1000
+        i0   = len(c1) - 60       # menit yang hilang di 60 candle 1m terakhir
+        gaps = max(0, round((c1[-1]["t"] - c1[i0]["t"]) / 60000) - 59)
+        data_txt = f"{len(c1)}/{len(c5)}/{len(c15)}|age{age1:.0f}s|gap{gaps}"
+        bad = None
+        if age1 > 150:
+            bad = "skip_stale"
+        elif gaps > 2:
+            bad = "skip_gap"
+        else:
+            try:
+                if abs(float(b["price"]["price"]) / c1[-1]["close"] - 1) > 0.01:
+                    bad = "skip_price"
+            except (ValueError, KeyError, TypeError, ZeroDivisionError):
+                bad = "skip_price"
+        if bad:
+            _trend_log({"utc": now.strftime("%Y-%m-%d %H:%M:%S"), "asset": sym,
+                        "market_id": m.get("id"), "question": q[:80],
+                        "decision": bad, "data": data_txt})
             return skip
         sigma = _ewma_vol([x["close"] for x in c1[-120:]])
         if not sigma:
@@ -2585,6 +2633,7 @@ async def analyze_trend(m: dict) -> dict:
         base = dict(skip, p_side=p_side, min_edge=min_edge)
         row["ask"] = round(ask_real, 3) if ask_real is not None else ""
         row["htf"] = round(htf, 3) if htf is not None else ""
+        row["data"] = data_txt
         if ask_real is None:
             _trend_log(dict(row, decision="skip_nobook"))
             return base
@@ -2667,8 +2716,9 @@ Balas HANYA satu baris JSON: {{"approve":true,"confidence":70,"reason":"maks 8 k
 async def run_batch(cat: str, sel: str) -> int:
     """Satu batch: analisis market kategori `cat` satu per satu. Return jumlah market dianalisis."""
     demo  = is_demo()
-    label = f"{CAT_NAMES[cat]} ≤ {BATCH_HOURS} jam"
-    raw   = await _fetch_markets_in_window(BATCH_HOURS, category=cat)
+    hours = CRYPTO_MAX_JAM if cat == "crypto" else BATCH_HOURS
+    label = f"{CAT_NAMES[cat]} ≤ {hours} jam"
+    raw   = await _fetch_markets_in_window(hours, category=cat)
     live, rest = [], []
     for p in (_parse_market(m) for m in raw):
         if not p or _recently_analyzed(p["id"]):
@@ -2755,7 +2805,8 @@ async def run_batch(cat: str, sel: str) -> int:
             rec(ask, "tidak: edge habis")   # harga ask aktual sudah menghabiskan selisih peluang
             continue
 
-        amount = get_bet_amount(conf)
+        is_crypto = cat == "crypto" or kind == "trend"
+        amount = min(get_bet_amount(conf), MAX_BET_CRYPTO if is_crypto else MAX_BET_LAIN)
         book = get_book_prices(token, amount)
         if not book or book["worst"] is None:
             logger.info("⏭️ Skip — likuiditas order book kurang")
@@ -2815,6 +2866,8 @@ async def main():
     state = load_state()
     state["active"] = False
     state["mode"]   = None
+    if state.get("category") == "bitcoin":     # nama lama kategori
+        state["category"] = "crypto"
     save_state(state)
     logger.info("🔄 State direset — pilih mode dulu")
 
