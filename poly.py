@@ -67,12 +67,18 @@ SPORTS_KEYWORDS = [
 ]
 
 SKIP_MARKET_KEYWORDS = [
+    # Pilihan ganda / proposisi / range — pakai "will"
+    "will",
+    # Sepak bola
     "soccer", "football", "premier league", "la liga", "serie a",
     "bundesliga", "champions league", "world cup", "mls", "ligue 1",
     "goal", "goals", "offsides",
+    # F1 / Motorsport
     "f1", "formula 1", "formula one", "fastest lap", "grand prix",
     "qualifying", "pole position", "podium", "nascar", "race",
+    # Golf
     "golf", "pga", "masters",
+    # Sub-market / pilihan ganda
     "map 1", "map 2", "map 3", "map 4", "map 5",
     "first half", "second half", "halftime", "1h ", "2h ",
     "first blood", "most kills", "first tower", "first baron",
@@ -84,24 +90,11 @@ SKIP_MARKET_KEYWORDS = [
     "draw", "tie", "seri", "imbang", "drawn",
     "win map", "win round", "win half",
     "practice", "qualify",
+    # Sub-market tambahan (hanya ambil pertandingan utama tim vs tim)
     "game 1", "game 2", "game 3", "game 4", "game 5",
     "handicap", "total maps", "games total",
     "spread", "total",
 ]
-
-# ── Pola "range harga" — market binary YES/NO yang isinya rentang dua angka ──
-# Contoh: "Will BTC be between $40,000 and $42,000?", "Oil in range 40-42?"
-_RANGE_RX = re.compile(
-    r"\b(?:between|range(?:\s+of)?|from)\b[^0-9$]{0,12}\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?"
-    r"[^0-9$]{0,12}\b(?:and|to|-|–)\b[^0-9$]{0,12}\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?",
-    re.I,
-)
-
-
-def _is_range_market(question: str) -> bool:
-    """True kalau pertanyaan berisi rentang dua angka (between X and Y, X-Y, range X to Y)."""
-    return bool(_RANGE_RX.search(question or ""))
-
 
 SPORT_ONLY_KEYWORDS = [
     "nfl", "nba", "nhl", "mlb",
@@ -869,7 +862,6 @@ async def export_csv():
 
 
 async def export_trend_csv():
-    """CSV trend kripto: (1) log keputusan Binance/Chainlink, (2) hasil posisi Up/Down kripto."""
     stamp = datetime.now(WIB).strftime("%Y%m%d_%H%M")
     kirim = False
     try:
@@ -988,7 +980,6 @@ async def telegram_poll_loop():
 # ═══════════════════════════════════════════════════════════════
 
 def _get_poly_client():
-    """Buat client SDK baru polymarket."""
     from polymarket import SecureClient, PRODUCTION
     return SecureClient.create(
         private_key=POLYMARKET_WALLET_KEY,
@@ -1043,7 +1034,6 @@ def _mark_analyzed(market_id: str):
 
 
 def _next_category() -> str | None:
-    """Kategori untuk siklus ini; untuk mode bergantian, nomor siklus maju satu."""
     state = load_state()
     sel = state.get("category")
     if not sel:
@@ -1069,7 +1059,6 @@ def _parse_game_time(value) -> datetime | None:
 
 
 async def _fetch_esports_markets(hours: float) -> list[dict]:
-    """Ambil market esports yang gameStartTime-nya dalam `hours` jam ke depan."""
     now        = datetime.now(timezone.utc)
     limit_time = now + timedelta(hours=hours)
     found: dict[str, dict] = {}
@@ -1114,7 +1103,6 @@ async def _fetch_esports_markets(hours: float) -> list[dict]:
 
 
 async def _fetch_tag_markets(tag_ids: list[str], hours: float) -> list[dict]:
-    """Ambil market dari event ber-tag tertentu yang berakhir dalam `hours` jam."""
     now        = datetime.now(timezone.utc)
     limit_time = now + timedelta(hours=hours)
     found: dict[str, dict] = {}
@@ -1205,10 +1193,6 @@ def _parse_market(m: dict) -> dict | None:
 
         question = m.get("question", "").lower()
         if any(kw in question for kw in SKIP_MARKET_KEYWORDS):
-            return None
-
-        # Skip market "range harga" (between X and Y, X-Y, range X to Y)
-        if _is_range_market(question):
             return None
 
         yes = float(prices[0])
@@ -1339,7 +1323,6 @@ def get_best_bid(token_id: str) -> float | None:
 
 
 def get_book_prices(token_id: str, amount_usd: float | None = None) -> dict | None:
-    """Ask/bid asli dari order book + estimasi harga isi untuk `amount_usd`."""
     try:
         import httpx as _h
         r = _h.get(f"{CLOB_API}/book", params={"token_id": token_id}, timeout=10)
@@ -1379,7 +1362,6 @@ def get_best_ask(token_id: str) -> float | None:
 
 
 def _fill_price(res: dict, fallback: float) -> float:
-    """Harga isi sebenarnya (dibayar / share diterima); fallback ke estimasi."""
     try:
         o = res.get("order")
         making = float(getattr(o, "making_amount", 0) or 0)
