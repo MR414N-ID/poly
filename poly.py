@@ -49,6 +49,8 @@ ESPORTS_SERIES_IDS = [
     "10429", "10430", "10431", "10432",
 ]
 ESPORTS_TAG_ID = "100639"
+FETCH_CACHE_TTL = 300   # cache hasil fetch esport/tag (detik)
+FETCH_MAX_OFFSET = 200  # batas offset (maks 2 halaman per series/tag)
 
 SPORTS_KEYWORDS = [
     "nfl", "nba", "nhl", "mlb",
@@ -67,8 +69,6 @@ SPORTS_KEYWORDS = [
 ]
 
 SKIP_MARKET_KEYWORDS = [
-    # Pilihan ganda / proposisi / range — pakai "will"
-    "will",
     # Sepak bola
     "soccer", "football", "premier league", "la liga", "serie a",
     "bundesliga", "champions league", "world cup", "mls", "ligue 1",
@@ -346,11 +346,17 @@ def _extract_team_keys(question: str) -> list[str]:
 
 
 def team_already_held(question: str) -> bool:
+    """True kalau ada posisi terbuka dengan tim yang sama.
+    Posisi yang end_date-nya sudah lewat dianggap tidak menghalangi (biar tidak nyangkut)."""
     positions = load_positions()
     new_keys  = set(_extract_team_keys(question))
     if not new_keys:
         return False
+    now = datetime.now(timezone.utc)
     for pos in positions.values():
+        end = _parse_game_time(pos.get("end_date"))
+        if end is not None and end <= now:
+            continue    # posisi sudah lewat — jangan blokir
         existing_keys = set(_extract_team_keys(pos.get("question", "")))
         if len(new_keys & existing_keys) >= 2:
             return True
@@ -1058,7 +1064,32 @@ def _parse_game_time(value) -> datetime | None:
         return None
 
 
+# ── Cache fetch (esport / tag) — kurangi request ke Gamma API ──
+_FETCH_CACHE: dict = {}
+
+
+def _cache_get(key: str):
+    hit = _FETCH_CACHE.get(key)
+    if hit and _time.time() - hit[0] < FETCH_CACHE_TTL:
+        return hit[1]
+    return None
+
+
+def _cache_set(key: str, value):
+    _FETCH_CACHE[key] = (_time.time(), value)
+    if len(_FETCH_CACHE) > 50:
+        old = sorted(_FETCH_CACHE.items(), key=lambda kv: kv[1][0])[:10]
+        for k, _ in old:
+            _FETCH_CACHE.pop(k, None)
+
+
 async def _fetch_esports_markets(hours: float) -> list[dict]:
+    """Ambil market esports yang gameStartTime-nya dalam `hours` jam ke depan."""
+    ckey = f"esport:{hours}"
+    cached = _cache_get(ckey)
+    if cached is not None:
+        return cached
+
     now        = datetime.now(timezone.utc)
     limit_time = now + timedelta(hours=hours)
     found: dict[str, dict] = {}
@@ -1067,7 +1098,7 @@ async def _fetch_esports_markets(hours: float) -> list[dict]:
         for series_id in ESPORTS_SERIES_IDS:
             try:
                 offset = 0
-                while offset <= 1000:
+                while offset <= FETCH_MAX_OFFSET:
                     r = await c.get(f"{GAMMA_API}/events", params={
                         "series_id": series_id,
                         "tag_id":    ESPORTS_TAG_ID,
@@ -1098,11 +1129,20 @@ async def _fetch_esports_markets(hours: float) -> list[dict]:
             except Exception:
                 failed = True
     if failed:
-        logger.error("❌ Gagal scan")
-    return list(found.values())
+        logger.error("❌ Gagal scan esport")
+    result = list(found.values())
+    if result:
+        _cache_set(ckey, result)
+    return result
 
 
 async def _fetch_tag_markets(tag_ids: list[str], hours: float) -> list[dict]:
+    """Ambil market dari event ber-tag tertentu yang berakhir dalam `hours` jam."""
+    ckey = f"tag:{','.join(tag_ids)}:{hours}"
+    cached = _cache_get(ckey)
+    if cached is not None:
+        return cached
+
     now        = datetime.now(timezone.utc)
     limit_time = now + timedelta(hours=hours)
     found: dict[str, dict] = {}
@@ -1111,7 +1151,7 @@ async def _fetch_tag_markets(tag_ids: list[str], hours: float) -> list[dict]:
         for tag_id in tag_ids:
             try:
                 offset = 0
-                while offset <= 1000:
+                while offset <= FETCH_MAX_OFFSET:
                     r = await c.get(f"{GAMMA_API}/events", params={
                         "tag_id":       tag_id,
                         "active":       "true",
@@ -1139,8 +1179,11 @@ async def _fetch_tag_markets(tag_ids: list[str], hours: float) -> list[dict]:
             except Exception:
                 failed = True
     if failed:
-        logger.error("❌ Gagal scan")
-    return list(found.values())
+        logger.error("❌ Gagal scan tag")
+    result = list(found.values())
+    if result:
+        _cache_set(ckey, result)
+    return result
 
 
 async def _fetch_markets_in_window(hours: float, sports_only: bool = False,
@@ -1629,6 +1672,7 @@ async def _groq_post(c, key, payload):
 
 
 async def _price_gate(m: dict) -> bool:
+    """Cek harga dulu, baru tanya Groq: minimal satu sisi (YES/NO) punya ask di MIN_ODDS..MAX_ODDS."""
     res = await asyncio.gather(
         *(asyncio.to_thread(get_book_prices, m.get(k)) for k in ("token_yes", "token_no")),
         return_exceptions=True)
@@ -1953,6 +1997,10 @@ async def run_cycle():
             continue
         if not can_open_new_position():
             break
+
+        if not await _price_gate(m):
+            _mark_analyzed(m["id"])
+            continue
 
         await asyncio.sleep(3)
         analysis = await analyze_market(m)
@@ -2963,6 +3011,12 @@ async def run_cycle_poly3():
         if kind == "drop":
             _mark_analyzed(m["id"])
             continue
+
+        # Cek harga ask dulu sebelum tanya Groq (hemat panggilan)
+        if kind is None and not await _price_gate(m):
+            _mark_analyzed(m["id"])
+            continue
+
         if kind == "level":
             analysis = await analyze_level(m)
         elif kind == "trend":
