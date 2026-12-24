@@ -49,8 +49,8 @@ ESPORTS_SERIES_IDS = [
     "10429", "10430", "10431", "10432",
 ]
 ESPORTS_TAG_ID = "100639"
-FETCH_CACHE_TTL = 300   # cache hasil fetch esport/tag (detik)
-FETCH_MAX_OFFSET = 200  # batas offset (maks 2 halaman per series/tag)
+FETCH_CACHE_TTL = 300
+FETCH_MAX_OFFSET = 200
 
 SPORTS_KEYWORDS = [
     "nfl", "nba", "nhl", "mlb",
@@ -69,16 +69,12 @@ SPORTS_KEYWORDS = [
 ]
 
 SKIP_MARKET_KEYWORDS = [
-    # Sepak bola
     "soccer", "football", "premier league", "la liga", "serie a",
     "bundesliga", "champions league", "world cup", "mls", "ligue 1",
     "goal", "goals", "offsides",
-    # F1 / Motorsport
     "f1", "formula 1", "formula one", "fastest lap", "grand prix",
     "qualifying", "pole position", "podium", "nascar", "race",
-    # Golf
     "golf", "pga", "masters",
-    # Sub-market / pilihan ganda
     "map 1", "map 2", "map 3", "map 4", "map 5",
     "first half", "second half", "halftime", "1h ", "2h ",
     "first blood", "most kills", "first tower", "first baron",
@@ -90,7 +86,6 @@ SKIP_MARKET_KEYWORDS = [
     "draw", "tie", "seri", "imbang", "drawn",
     "win map", "win round", "win half",
     "practice", "qualify",
-    # Sub-market tambahan (hanya ambil pertandingan utama tim vs tim)
     "game 1", "game 2", "game 3", "game 4", "game 5",
     "handicap", "total maps", "games total",
     "spread", "total",
@@ -179,11 +174,9 @@ CAT_KEY_GROUP = {
 
 
 def _groq_key(cat) -> str:
-    """Dipertahankan untuk kompatibilitas; tidak dipakai lagi (lihat _groq_key_rotate)."""
     return GROQ_KEYS_BY_GROUP.get(CAT_KEY_GROUP.get(cat, ""), "") or GROQ_API_KEY
 
 
-# ── Rotasi API key Groq per market (round-robin semua key) ────
 _GROQ_KEY_POOL = [k for k in (
     GROQ_KEY_SPORT,
     GROQ_KEY_ESPORT,
@@ -194,7 +187,6 @@ _GROQ_KEY_IDX = 0
 
 
 def _groq_key_rotate() -> str:
-    """Ambil key berikutnya dari pool. Setiap panggilan Groq = key berbeda (round-robin)."""
     global _GROQ_KEY_IDX
     if not _GROQ_KEY_POOL:
         return GROQ_API_KEY
@@ -210,11 +202,9 @@ CATEGORY_TAG_IDS = {
 }
 
 MAX_SPREAD_PCT = 5.0
-
 MIN_ODDS = 0.40
 MAX_ODDS = 0.60
-
-MIN_CONFIDENCE      = 65
+MIN_CONFIDENCE = 65
 
 def get_bet_amount(conf: int) -> float:
     if conf >= 80:
@@ -223,6 +213,7 @@ def get_bet_amount(conf: int) -> float:
         return 2.0
     else:
         return 1.0
+
 EXIT_UPPER          = 0.99
 SCAN_INTERVAL_MENIT = 5
 MIN_USDC_BALANCE    = 5.0
@@ -232,8 +223,7 @@ ENABLE_SELL            = True
 ENABLE_AUTO_SELL       = False
 MAX_DAILY_LOSSES       = 10
 ALERT_BALANCE_DROP_PCT = 20
-
-VIRTUAL_START_BALANCE = 10.0
+VIRTUAL_START_BALANCE  = 10.0
 
 POSITIONS_FILE       = "positions.json"
 DAILY_STATS_FILE     = "daily_stats.json"
@@ -346,8 +336,6 @@ def _extract_team_keys(question: str) -> list[str]:
 
 
 def team_already_held(question: str) -> bool:
-    """True kalau ada posisi terbuka dengan tim yang sama.
-    Posisi yang end_date-nya sudah lewat dianggap tidak menghalangi (biar tidak nyangkut)."""
     positions = load_positions()
     new_keys  = set(_extract_team_keys(question))
     if not new_keys:
@@ -356,7 +344,7 @@ def team_already_held(question: str) -> bool:
     for pos in positions.values():
         end = _parse_game_time(pos.get("end_date"))
         if end is not None and end <= now:
-            continue    # posisi sudah lewat — jangan blokir
+            continue
         existing_keys = set(_extract_team_keys(pos.get("question", "")))
         if len(new_keys & existing_keys) >= 2:
             return True
@@ -554,20 +542,13 @@ def kb_after_start():
     ]
 
 
-# ═══════════════════════════════════════════════════════════════
-#  TELEGRAM CALLBACK HANDLER
-# ═══════════════════════════════════════════════════════════════
-
 async def handle_callback(data: str, cb_id: str, message_id: int):
     state = load_state()
 
     if data == "change_mode":
         save_state({"mode": None, "active": False})
         await tg_answer_callback(cb_id, "Pilih mode")
-        await tg_send(
-            "🔀 <b>GANTI MODE</b>\n\nPilih mode dana:",
-            kb_mode_select()
-        )
+        await tg_send("🔀 <b>GANTI MODE</b>\n\nPilih mode dana:", kb_mode_select())
         return
 
     if data.startswith("mode_"):
@@ -578,26 +559,18 @@ async def handle_callback(data: str, cb_id: str, message_id: int):
                 await tg_answer_callback(cb_id, "⚠️ Wallet belum diisi")
                 await tg_send(
                     "⚠️ Mode REAL butuh <code>POLYMARKET_WALLET_KEY</code> "
-                    "dan <code>POLYMARKET_FUNDER_ADDRESS</code>.\nPakai DEMO dulu."
-                )
+                    "dan <code>POLYMARKET_FUNDER_ADDRESS</code>.\nPakai DEMO dulu.")
                 return
             save_state({"mode": "REAL", "active": False})
             await tg_answer_callback(cb_id, "✅ Mode REAL dipilih")
-            await tg_send(
-                "✅ Mode: 💵 <b>DANA REAL</b>\n\n"
-                "Pilih aksi:",
-                kb_main()
-            )
+            await tg_send("✅ Mode: 💵 <b>DANA REAL</b>\n\nPilih aksi:", kb_main())
         else:
             save_state({"mode": "DEMO", "active": False})
             bal = load_virtual_balance()
             await tg_answer_callback(cb_id, "✅ Mode DEMO dipilih")
             await tg_send(
-                f"✅ Mode: 🎮 <b>DANA DEMO</b>\n"
-                f"Saldo fiktif: <b>${bal:.2f}</b>\n\n"
-                "Pilih aksi:",
-                kb_main()
-            )
+                f"✅ Mode: 🎮 <b>DANA DEMO</b>\nSaldo fiktif: <b>${bal:.2f}</b>\n\nPilih aksi:",
+                kb_main())
         return
 
     if data == "start":
@@ -609,8 +582,7 @@ async def handle_callback(data: str, cb_id: str, message_id: int):
         await tg_send(
             "📂 <b>PILIH KATEGORI</b>\n\n"
             "Esport + Sport dan Semua Kategori berganti tiap siklus.",
-            kb_category()
-        )
+            kb_category())
         return
 
     if data == "back":
@@ -645,18 +617,14 @@ async def handle_callback(data: str, cb_id: str, message_id: int):
             f"Scan & auto buy aktif.\n"
             f"Mode: <b>{state['mode']}</b> | Min confidence: {MIN_CONFIDENCE}%\n"
             f"Kategori: <b>{CAT_NAMES[key]}</b>",
-            kb_after_start()
-        )
+            kb_after_start())
         return
 
     if data == "stop":
         state["active"] = False
         save_state(state)
         await tg_answer_callback(cb_id, "⏸️ Bot dihentikan")
-        await tg_send(
-            "⏸️ <b>BOT DIHENTIKAN</b>\nPosisi tetap tersimpan.",
-            kb_main()
-        )
+        await tg_send("⏸️ <b>BOT DIHENTIKAN</b>\nPosisi tetap tersimpan.", kb_main())
         return
 
     if data == "status":
@@ -697,9 +665,7 @@ async def handle_callback(data: str, cb_id: str, message_id: int):
             await tg_answer_callback(cb_id, "✅ Reset selesai")
             await tg_send(
                 f"🔄 <b>RESET DEMO</b>\nSaldo kembali ${VIRTUAL_START_BALANCE:.2f}, "
-                "semua posisi & riwayat dihapus.",
-                kb_main()
-            )
+                "semua posisi & riwayat dihapus.", kb_main())
         else:
             await tg_answer_callback(cb_id, "⚠️ Reset hanya untuk DEMO")
             await tg_send("⚠️ Reset hanya tersedia di mode DEMO.", kb_main())
@@ -741,8 +707,7 @@ async def build_status_text() -> str:
             except Exception:
                 pass
         lines.append(
-            f"• {p['question'][:50]} — {p['outcome']} @ {p['entry_price']:.2f}{sisa}"
-        )
+            f"• {p['question'][:50]} — {p['outcome']} @ {p['entry_price']:.2f}{sisa}")
     return "\n".join(lines)
 
 
@@ -796,8 +761,7 @@ async def build_pnl_text() -> str:
                 except Exception:
                     pass
             lines.append(
-                f"• {p['question'][:50]} — {p['outcome']} @ {p['entry_price']:.2f}{sisa}"
-            )
+                f"• {p['question'][:50]} — {p['outcome']} @ {p['entry_price']:.2f}{sisa}")
 
     lines += [
         "",
@@ -833,8 +797,7 @@ def build_history_text(limit: int = 10) -> str:
         lines.append(
             f"{emoji} {h['tanggal']} | {h['outcome']} | "
             f"${h['pnl_usd']:+.2f} ({h['pnl_pct']:+.1f}%)\n"
-            f"   {h['question'][:50]}"
-        )
+            f"   {h['question'][:50]}")
     return "\n".join(lines)
 
 
@@ -916,8 +879,7 @@ async def telegram_poll_loop():
         async with httpx.AsyncClient(timeout=10) as c:
             await c.get(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates",
-                params={"offset": -1, "timeout": 0}
-            )
+                params={"offset": -1, "timeout": 0})
         logger.info("✅ Drop pending updates selesai")
     except Exception as e:
         logger.warning(f"⚠️ Drop updates error: {e}")
@@ -935,8 +897,7 @@ async def telegram_poll_loop():
                 r = await c.get(
                     f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates",
                     params={"offset": offset, "timeout": 25,
-                            "allowed_updates": json.dumps(["callback_query", "message"])},
-                )
+                            "allowed_updates": json.dumps(["callback_query", "message"])})
 
             if r.status_code == 429:
                 retry_after = int(r.headers.get("Retry-After", retry_delay))
@@ -963,15 +924,13 @@ async def telegram_poll_loop():
                 if "callback_query" in upd:
                     cb = upd["callback_query"]
                     await handle_callback(
-                        cb["data"], cb["id"], cb["message"]["message_id"]
-                    )
+                        cb["data"], cb["id"], cb["message"]["message_id"])
                 elif "message" in upd:
                     txt = (upd["message"].get("text") or "").strip()
                     if txt == "/start":
                         await tg_send_photo(
                             "🤖 <b>BOT POLYMARKET</b>\n\nPilih mode dana:",
-                            kb_mode_select()
-                        )
+                            kb_mode_select())
                     elif txt == "/menu":
                         await tg_send("🎛️ Menu utama:", kb_main())
 
@@ -990,8 +949,7 @@ def _get_poly_client():
     return SecureClient.create(
         private_key=POLYMARKET_WALLET_KEY,
         wallet=POLYMARKET_FUNDER_ADDRESS or None,
-        environment=PRODUCTION,
-    )
+        environment=PRODUCTION)
 
 
 async def validate_wallet() -> tuple[bool, str]:
@@ -1064,7 +1022,6 @@ def _parse_game_time(value) -> datetime | None:
         return None
 
 
-# ── Cache fetch (esport / tag) — kurangi request ke Gamma API ──
 _FETCH_CACHE: dict = {}
 
 
@@ -1084,7 +1041,6 @@ def _cache_set(key: str, value):
 
 
 async def _fetch_esports_markets(hours: float) -> list[dict]:
-    """Ambil market esports yang gameStartTime-nya dalam `hours` jam ke depan."""
     ckey = f"esport:{hours}"
     cached = _cache_get(ckey)
     if cached is not None:
@@ -1137,7 +1093,6 @@ async def _fetch_esports_markets(hours: float) -> list[dict]:
 
 
 async def _fetch_tag_markets(tag_ids: list[str], hours: float) -> list[dict]:
-    """Ambil market dari event ber-tag tertentu yang berakhir dalam `hours` jam."""
     ckey = f"tag:{','.join(tag_ids)}:{hours}"
     cached = _cache_get(ckey)
     if cached is not None:
@@ -1219,7 +1174,6 @@ async def _fetch_markets_in_window(hours: float, sports_only: bool = False,
     elif sports_only:
         markets = [m for m in markets if _is_sports_market(m.get("question", ""))]
         logger.info(f"🔍 Filter sports: {len(markets)} market lolos")
-
         esports  = await _fetch_esports_markets(hours)
         esp_ids  = {str(m.get("id")) for m in esports}
         markets  = esports + [m for m in markets if str(m.get("id")) not in esp_ids]
@@ -1229,6 +1183,19 @@ async def _fetch_markets_in_window(hours: float, sports_only: bool = False,
 
 def _parse_market(m: dict) -> dict | None:
     try:
+        # ── FIX: buang market yang sudah closed / resolved ──
+        if m.get("closed"):
+            return None
+        if m.get("umaResolutionStatus") == "resolved":
+            return None
+        if m.get("resolved"):
+            return None
+
+        # ── FIX: buang market yang end_date-nya sudah lewat ──
+        end_dt = _parse_game_time(m.get("endDate"))
+        if end_dt is not None and end_dt <= datetime.now(timezone.utc):
+            return None
+
         raw    = m.get("outcomePrices", "[]")
         prices = json.loads(raw) if isinstance(raw, str) else raw
         if not prices or len(prices) != 2:
@@ -1369,6 +1336,10 @@ def get_book_prices(token_id: str, amount_usd: float | None = None) -> dict | No
     try:
         import httpx as _h
         r = _h.get(f"{CLOB_API}/book", params={"token_id": token_id}, timeout=10)
+        # ── FIX: 404 = token tidak ada di CLOB (market closed/kadaluarsa) ──
+        if r.status_code == 404:
+            return {"ask": None, "bid": None, "worst": None, "avg": None,
+                    "invalid": True}
         r.raise_for_status()
         book = r.json()
         asks = sorted((float(x["price"]), float(x["size"])) for x in book.get("asks") or [])
@@ -1377,7 +1348,7 @@ def get_book_prices(token_id: str, amount_usd: float | None = None) -> dict | No
         if not asks:
             return None
         out = {"ask": asks[0][0], "bid": bids[0][0] if bids else 0.0,
-               "worst": None, "avg": None}
+               "worst": None, "avg": None, "invalid": False}
         if amount_usd:
             remaining, spent, shares, worst = float(amount_usd), 0.0, 0.0, None
             for price, size in asks:
@@ -1426,6 +1397,8 @@ def buy_outcome(token_id: str, amount_usd: float) -> dict:
             return {"success": False, "error": "Minimal $1 per order"}
 
         info = get_book_prices(token_id)
+        if info and info.get("invalid"):
+            return {"success": False, "error": "Token tidak valid (market closed)"}
         ask  = info["ask"] if info else 0
         bid  = info["bid"] if info else 0
 
@@ -1559,8 +1532,7 @@ def redeem_position(market_id: str, condition_id: str) -> dict:
             key=POLYMARKET_WALLET_KEY,
             chain_id=POLYGON,
             signature_type=1,
-            funder=POLYMARKET_FUNDER_ADDRESS or None,
-        )
+            funder=POLYMARKET_FUNDER_ADDRESS or None)
         old.set_api_creds(old.create_or_derive_api_creds())
         if hasattr(old, "redeem"):
             resp = old.redeem(condition_id=condition_id)
@@ -1612,7 +1584,6 @@ async def get_news(query: str, max_items: int = 4) -> str:
 
 _GROQ_PACE: dict = {}
 _GROQ_BLOCK: dict = {}
-_LIM_NOTICE: dict = {}
 _RESET_RX = re.compile(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?")
 
 
@@ -1672,15 +1643,14 @@ async def _groq_post(c, key, payload):
 
 
 async def _price_gate(m: dict) -> bool:
-    """Cek harga dulu, baru tanya Groq: minimal satu sisi (YES/NO) punya ask di MIN_ODDS..MAX_ODDS."""
     res = await asyncio.gather(
         *(asyncio.to_thread(get_book_prices, m.get(k)) for k in ("token_yes", "token_no")),
         return_exceptions=True)
     ok = False
     for key, bk in zip(("yes_price", "no_price"), res):
-        if isinstance(bk, dict):
+        if isinstance(bk, dict) and not bk.get("invalid"):
             m[key] = bk["ask"]
-            if MIN_ODDS <= bk["ask"] <= MAX_ODDS:
+            if bk["ask"] is not None and MIN_ODDS <= bk["ask"] <= MAX_ODDS:
                 ok = True
     return ok
 
@@ -1739,8 +1709,7 @@ Balas HANYA satu baris JSON valid, tanpa teks lain, tanpa backtick:
         result["recommended_token"] = (
             market["token_yes"] if outcome == "YES"
             else market["token_no"] if outcome == "NO"
-            else None
-        )
+            else None)
         return result
 
     except Exception as e:
@@ -1803,8 +1772,7 @@ async def manage_open_positions() -> int:
                     sold += 1
                     await tg_send_photo(
                         f"🎉 <b>MENANG (DEMO)</b>\n{pos['question'][:80]}\n"
-                        f"+${gain:.2f} → saldo ${bal:.2f}"
-                    )
+                        f"+${gain:.2f} → saldo ${bal:.2f}")
                 else:
                     res = redeem_position(market_id, status.get("conditionId", ""))
                     if res.get("success"):
@@ -1817,19 +1785,16 @@ async def manage_open_positions() -> int:
                         _save_json("notif_cache.json", notif_data)
                         await tg_send_photo(
                             f"🎉 <b>CLAIM BERHASIL</b>\n"
-                            f"{pos['question'][:80]}\n+${gain:.2f}{tx_link}"
-                        )
+                            f"{pos['question'][:80]}\n+${gain:.2f}{tx_link}")
                     else:
                         notif_key = f"notif_claim_{market_id}"
                         if notif_key not in notif_data:
                             await tg_send(
                                 f"⚠️ <b>Claim gagal — lakukan manual</b>\n"
                                 f"{pos['question'][:80]}\n"
-                                f"Setelah claim manual di Polymarket, posisi akan terhapus otomatis."
-                            )
+                                f"Setelah claim manual di Polymarket, posisi akan terhapus otomatis.")
                             notif_data[notif_key] = True
                             _save_json("notif_cache.json", notif_data)
-
                         try:
                             poly_client = _get_poly_client()
                             open_pos    = list(poly_client.list_positions())
@@ -1841,17 +1806,14 @@ async def manage_open_positions() -> int:
                                 _save_json("notif_cache.json", notif_data)
                                 await tg_send(
                                     f"✅ Posisi sudah di-claim manual, dihapus dari tracking.\n"
-                                    f"{pos['question'][:60]}"
-                                )
+                                    f"{pos['question'][:60]}")
                         except Exception as e:
                             logger.warning(f"⚠️ Cek posisi manual gagal: {e}")
             else:
                 close_position(market_id, realized_pnl=-cost,
                                exit_price=0.0, reason="KALAH")
                 await tg_send_photo(
-                    f"❌ <b>KALAH</b>\n{pos['question'][:80]}\n"
-                    f"-${cost:.2f}"
-                )
+                    f"❌ <b>KALAH</b>\n{pos['question'][:80]}\n-${cost:.2f}")
             continue
 
         if not ENABLE_AUTO_SELL:
@@ -1868,8 +1830,7 @@ async def manage_open_positions() -> int:
                 sold += 1
                 await tg_send_photo(
                     f"✅ <b>EXIT 0.99 (DEMO)</b>\n{pos['question'][:80]}\n"
-                    f"+${gain - cost:+.2f} → saldo ${bal:.2f}"
-                )
+                    f"+${gain - cost:+.2f} → saldo ${bal:.2f}")
             else:
                 res = sell_outcome(token_id, shares)
                 if res.get("success"):
@@ -1882,15 +1843,13 @@ async def manage_open_positions() -> int:
                     _save_json("notif_cache.json", notif_data)
                     await tg_send_photo(
                         f"✅ <b>JUAL 0.99</b>\n{pos['question'][:80]}\n"
-                        f"+${gain - cost:+.2f}{tx_link}"
-                    )
+                        f"+${gain - cost:+.2f}{tx_link}")
                 else:
                     notif_key = f"notif_sell_{market_id}"
                     if notif_key not in notif_data:
                         await tg_send(
                             f"⚠️ Gagal jual otomatis (no liquidity)\n"
-                            f"{pos['question'][:60]}\nTunggu market resolve."
-                        )
+                            f"{pos['question'][:60]}\nTunggu market resolve.")
                         notif_data[notif_key] = True
                         _save_json("notif_cache.json", notif_data)
     return sold
@@ -1936,8 +1895,7 @@ async def maybe_send_midnight_report():
     await tg_send_photo(
         f"🌙 <b>LAPORAN HARIAN — {today_str}</b>\n"
         f"Trade: {len(today_h)} | ✅ {menang} menang | ❌ {kalah} kalah\n"
-        f"Win Rate: {wr:.1f}% | PnL: <b>${pnl_today:+.2f}</b>"
-    )
+        f"Win Rate: {wr:.1f}% | PnL: <b>${pnl_today:+.2f}</b>")
 
 
 async def check_real_balance_alert():
@@ -1956,14 +1914,13 @@ async def check_real_balance_alert():
     if drop_pct >= ALERT_BALANCE_DROP_PCT:
         await tg_send(
             f"🚨 <b>ALERT SALDO TURUN {drop_pct:.1f}%</b>\n"
-            f"Awal: ${start:.2f} → Sekarang: ${bal:.2f}"
-        )
+            f"Awal: ${start:.2f} → Sekarang: ${bal:.2f}")
     if bal < MIN_USDC_BALANCE:
         await tg_send(f"⚠️ <b>SALDO RENDAH: ${bal:.2f}</b>")
 
 
 # ═══════════════════════════════════════════════════════════════
-#  CYCLE
+#  CYCLE (versi lama, tidak dipakai poly3)
 # ═══════════════════════════════════════════════════════════════
 
 async def run_cycle():
@@ -1974,8 +1931,7 @@ async def run_cycle():
     if daily_loss_exceeded():
         await tg_send(
             f"🛑 <b>DAILY LOSS LIMIT</b>\n"
-            f"Sudah kalah {MAX_DAILY_LOSSES}x hari ini. Bot stop otomatis."
-        )
+            f"Sudah kalah {MAX_DAILY_LOSSES}x hari ini. Bot stop otomatis.")
         state["active"] = False
         save_state(state)
         return
@@ -2016,21 +1972,15 @@ async def run_cycle():
 
         ask = get_best_ask(token)
         if ask is None:
-            logger.info(f"⏭️ Skip — gagal ambil harga ask")
             continue
-
         if not (MIN_ODDS <= ask <= MAX_ODDS):
-            logger.info(f"⏭️ Skip — harga aktual {ask:.2f} di luar range {MIN_ODDS}-{MAX_ODDS}")
             continue
 
         amount = get_bet_amount(conf)
-
         book = get_book_prices(token, amount)
         if not book or book["worst"] is None:
-            logger.info("⏭️ Skip — likuiditas order book kurang")
             continue
         if book["worst"] > MAX_ODDS:
-            logger.info(f"⏭️ Skip — estimasi isi {book['worst']:.2f} di atas {MAX_ODDS}")
             continue
 
         if demo:
@@ -2056,8 +2006,7 @@ async def run_cycle():
                 f"📌 {m['question'][:90]}\n"
                 f"🎯 {analysis['recommended_outcome']} @ {fill:.2f} — ${amount:.2f}\n"
                 f"📊 Confidence: {conf}%\n"
-                f"🧠 {analysis.get('reasoning', '-')}{tx_link}"
-            )
+                f"🧠 {analysis.get('reasoning', '-')}{tx_link}")
         else:
             logger.error("❌ Gagal beli")
         await asyncio.sleep(2)
@@ -2083,8 +2032,7 @@ async def _housekeeping(force: bool = False) -> bool:
     if daily_loss_exceeded():
         await tg_send(
             f"🛑 <b>DAILY LOSS LIMIT</b>\n"
-            f"Sudah kalah {MAX_DAILY_LOSSES}x hari ini. Bot stop otomatis."
-        )
+            f"Sudah kalah {MAX_DAILY_LOSSES}x hari ini. Bot stop otomatis.")
         state["active"] = False
         save_state(state)
         return False
@@ -2107,7 +2055,7 @@ async def _sleep_active(seconds: float, sel=None):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  TREND KRIPTO: BINANCE + CHAINLINK  (market "Up or Down")
+#  TREND KRIPTO: BINANCE + CHAINLINK
 # ═══════════════════════════════════════════════════════════════
 
 import math
@@ -2731,6 +2679,10 @@ async def analyze_level(m: dict) -> dict:
         listed = m["yes_price"] if side_idx == 0 else m["no_price"]
         min_edge = TREND_MIN_EDGE + 0.04
         bk = await asyncio.to_thread(get_book_prices, token)
+        # ── FIX: token invalid (404) → skip langsung, jangan tanya Groq ──
+        if bk and bk.get("invalid"):
+            _trend_log(dict(row, decision="skip_invalid"))
+            return skip
         ask_real = bk["ask"] if bk else None
         edge = p_side - (ask_real if ask_real is not None else listed)
         dist_pct = (p_now / strike - 1) * 100
@@ -2907,6 +2859,10 @@ async def analyze_trend(m: dict) -> dict:
 
         min_edge = TREND_MIN_EDGE + (0.0 if src == "chainlink" else 0.04)
         bk = await asyncio.to_thread(get_book_prices, token)
+        # ── FIX: token invalid (404) → skip langsung ──
+        if bk and bk.get("invalid"):
+            _trend_log(dict(row, decision="skip_invalid"))
+            return skip
         ask_real = bk["ask"] if bk else None
         edge = p_side - (ask_real if ask_real is not None else listed)
         row.update({"now": p_now, "open": p_open, "move_pct": round(move_pct, 4),
@@ -2981,8 +2937,7 @@ async def run_cycle_poly3():
     if daily_loss_exceeded():
         await tg_send(
             f"🛑 <b>DAILY LOSS LIMIT</b>\n"
-            f"Sudah kalah {MAX_DAILY_LOSSES}x hari ini. Bot stop otomatis."
-        )
+            f"Sudah kalah {MAX_DAILY_LOSSES}x hari ini. Bot stop otomatis.")
         state["active"] = False
         save_state(state)
         return
@@ -3012,7 +2967,6 @@ async def run_cycle_poly3():
             _mark_analyzed(m["id"])
             continue
 
-        # Cek harga ask dulu sebelum tanya Groq (hemat panggilan)
         if kind is None and not await _price_gate(m):
             _mark_analyzed(m["id"])
             continue
@@ -3080,8 +3034,7 @@ async def run_cycle_poly3():
                 f"📌 {m['question'][:90]}\n"
                 f"🎯 {analysis['recommended_outcome']} @ {fill:.2f} — ${amount:.2f}\n"
                 f"📊 Confidence: {conf}%\n"
-                f"🧠 {analysis.get('reasoning', '-')}{tx_link}"
-            )
+                f"🧠 {analysis.get('reasoning', '-')}{tx_link}")
         else:
             logger.error("❌ Gagal beli")
             if kind in ("trend", "level"):
